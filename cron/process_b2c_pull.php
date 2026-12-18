@@ -283,7 +283,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
 
                                       // Preserve account attribution for legacy/inactive IDs,
                                       // but never treat them as eligible for automatic credit.
-                                      if (!$userRow) {
+                                      if (!$userRow && trim((string) $billRef) !== '') {
                                           $legacyOwnerStmt = $conn->prepare(
                                               "SELECT id FROM users WHERE wallet_id = ? LIMIT 1 FOR UPDATE"
                                           );
@@ -307,7 +307,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $reconciliationStatus = 'ineligible';
                                               $reconciliationReason = 'The wallet reference belongs to an account without a currently active approved wallet-ID reservation.';
                                           } else {
-                                          $typeForPolicy = strtolower((string) $transType);
+                                          $typeForPolicy = strtolower(preg_replace('/[^a-z0-9]/i', '', (string) $transType) ?? '');
                                           $isStkPayment = (
                                               strpos($typeForPolicy, 'customerpaybillonline') !== false
                                               || strpos($typeForPolicy, 'stk') !== false
