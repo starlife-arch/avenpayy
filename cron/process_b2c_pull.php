@@ -3,6 +3,7 @@ require_once __DIR__ . '/../lib/cron_guard.php';
 av_cron_guard();
 require_once __DIR__ . '/../lib/ledger.php';
 require_once __DIR__ . '/../lib/phone_verification.php';
+require_once __DIR__ . '/../lib/notifications.php';
 require_once __DIR__ . '/../lib/logger.php';
 require_once __DIR__ . '/../database_config/env.php';
 require_once __DIR__ . '/../lib/daraja_environment.php';
@@ -265,7 +266,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       // can receive a PayBill wallet credit. Legacy wallet_id values
                                       // are intentionally not sufficient.
                                       $stmtUser = $conn->prepare(
-                                          "SELECT u.id, r.wallet_id
+                                          "SELECT u.id, r.wallet_id, u.username, u.email
                                            FROM users u
                                            INNER JOIN wallet_id_reservations r
                                              ON r.id = u.active_wallet_reservation_id
@@ -432,6 +433,20 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $auditStmt->close();
                                           }
                                           $conn->commit();
+                                          if (isset($userRow['email'], $userRow['username']) && filter_var((string) $userRow['email'], FILTER_VALIDATE_EMAIL)) {
+                                              av_notify_lifecycle(
+                                                  (string) $userRow['email'],
+                                                  (string) $userRow['username'],
+                                                  'Your AvenPay account has been suspended for a funding review',
+                                                  'Account suspended for funding review',
+                                                  'A manual PayBill deposit was received from a phone number that is not approved for your merchant account. The deposit was not credited. Contact AvenPay Support and complete the review before account access can be restored.',
+                                                  ['PayBill receipt' => (string) $transId, 'Sender phone' => (string) ($senderPhone ?? 'Unavailable')],
+                                                  'security',
+                                                  'Contact AvenPay Support',
+                                                  'https://avenpay.co.ke/contact',
+                                                  'paybill-auto-suspension-' . (string) $transId
+                                              );
+                                          }
                                           $walletCreditedStatus = "<span style='color: orange;'>Not credited; account suspended for funding review</span>";
                                       } else {
                                           $stmtCheck = $conn->prepare(
