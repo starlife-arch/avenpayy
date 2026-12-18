@@ -211,6 +211,10 @@ function av_b2c_sched_post(string $url, string $token, array $payload): array
 }
 
 $logName = 'scheduled_withdrawals.log';
+$existingLog = av_log_path($logName);
+if (is_file($existingLog)) {
+    @chmod($existingLog, 0600);
+}
 $lockPath = sys_get_temp_dir() . '/avenpay_scheduled_withdrawals.lock';
 $lockHandle = fopen($lockPath, 'c');
 
@@ -537,6 +541,10 @@ try {
     av_log($logName, $message);
     exit(1);
 } finally {
+    $finalLog = av_log_path($logName);
+    if (is_file($finalLog)) {
+        @chmod($finalLog, 0600);
+    }
     if (is_resource($lockHandle)) {
         flock($lockHandle, LOCK_UN);
         fclose($lockHandle);
