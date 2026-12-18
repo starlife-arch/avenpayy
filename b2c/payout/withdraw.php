@@ -8,6 +8,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 }
 require_once __DIR__ . '/../../lib/ledger.php';
 require_once __DIR__ . '/../../lib/withdrawal_schedule.php';
+require_once __DIR__ . '/../../lib/notifications.php';
 require_once __DIR__ . '/../../database_config/env.php';
 // b2c/payout/withdraw.php
 session_start(); // <-- Added session_start() to allow session authentication from fetch requests
@@ -91,7 +92,7 @@ $apiSecurityKey = is_string($apiSecurityKey) ? $apiSecurityKey : '';
 
 if (!empty($apiWalletId) && !empty($apiSecurityKey)) {
     // API / cURL Mode: Authenticate using Wallet ID and Security Credential API Key
-    $stmt = $conn->prepare("SELECT id, username, wallet_id, phone_number, b2c_wallet_balance, b2c_withdrawal_pin, b2c_security_credential, use_custom_mpesa FROM users WHERE wallet_id = ? LIMIT 1");
+    $stmt = $conn->prepare("SELECT id, username, email, wallet_id, phone_number, b2c_wallet_balance, b2c_withdrawal_pin, b2c_security_credential, use_custom_mpesa FROM users WHERE wallet_id = ? LIMIT 1");
     if ($stmt) {
         $stmt->bind_param("s", $apiWalletId);
         $stmt->execute();
@@ -563,6 +564,42 @@ try {
         ]);
     }
     exit();
+}
+
+
+/*
+ * Queue the request-received email only after the wallet reservation and
+ * withdrawal records have committed. Email failure must never reverse payout
+ * scheduling or alter the wallet ledger.
+ */
+try {
+    $notifyEmail = (string)($userRes['email'] ?? '');
+    if (filter_var($notifyEmail, FILTER_VALIDATE_EMAIL)) {
+        $queued = av_notify_lifecycle(
+            $notifyEmail,
+            (string)($userRes['username'] ?? 'AvenPay customer'),
+            'AvenPay payout request scheduled',
+            'Your payout request has been scheduled',
+            'We received your M-Pesa payout request. The funds have been reserved, but the payout has not yet been sent. Processing is scheduled after two Kenyan working days, excluding weekends and recorded public holidays.',
+            [
+                'Payout amount' => 'KES ' . number_format($amount, 2),
+                'Recipient number' => $recipientPhone,
+                'Withdrawal fee' => 'KES ' . number_format($withdrawalFee, 2),
+                'Total reserved' => 'KES ' . number_format($totalDeduction, 2),
+                'Expected processing date' => $dueAt->format('D, d M Y H:i') . ' EAT',
+                'Request reference' => (string)$requestId
+            ],
+            'default',
+            'View payout history',
+            'https://avenpay.co.ke/b2c/transactions.php',
+            'withdrawal:' . $txId . ':scheduled'
+        );
+        if (!$queued) {
+            error_log('AvenPay payout scheduled email could not be queued for transaction ' . $txId . '.');
+        }
+    }
+} catch (Throwable $notificationError) {
+    error_log('AvenPay payout scheduled notification failed: ' . get_class($notificationError));
 }
 
 // "success" preserves the existing frontend contract; it means scheduled,
