@@ -12,7 +12,7 @@ require_once __DIR__ . '/../../database_config/db.php';
 require_once __DIR__ . '/../../lib/b2c_callback_intake.php';
 require_once __DIR__ . '/../../lib/b2c_callback_processor.php';
 
-$rawPayload = file_get_contents('php://input');
+$rawPayload = file_get_contents('php://input', false, null, 0, 262145);
 if (!is_string($rawPayload)) {
     http_response_code(400);
     echo json_encode(['ResultCode' => 1, 'ResultDesc' => 'Invalid callback body']);

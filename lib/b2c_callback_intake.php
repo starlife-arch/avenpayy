@@ -89,6 +89,10 @@ if (!function_exists('av_b2c_store_callback')) {
             }
         }
 
+        if (in_array($transactionId, ['UJG1000000', 'UJK0000000', 'UJG0000000', 'UJN0000000'], true)) {
+            $transactionId = null;
+        }
+
         $callbackHash = hash('sha256', $callbackType . "\0" . $rawPayload);
 
         $stmt = $conn->prepare(
