@@ -100,15 +100,23 @@ function av_find_stk_topup_match($conn, $walletId, $senderPhone, $amount, $trans
 
     try {
         $timezone = new DateTimeZone('Africa/Nairobi');
-        $digits = preg_replace('/[^0-9]/', '', (string) $transactionTime);
+        $rawTime = trim((string) $transactionTime);
+        $digits = preg_replace('/[^0-9]/', '', $rawTime);
         if (strlen($digits) === 14) {
             $transactionDate = DateTime::createFromFormat('!YmdHis', $digits, $timezone);
-            if (!$transactionDate) return null;
+        } elseif (preg_match('/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/', $rawTime)) {
+            $transactionDate = DateTime::createFromFormat('!Y-m-d H:i:s', $rawTime, $timezone);
         } else {
-            $transactionDate = new DateTime((string) $transactionTime, $timezone);
+            $transactionDate = false;
+        }
+        $dateErrors = DateTime::getLastErrors();
+        if (!$transactionDate || ($dateErrors !== false && ($dateErrors['warning_count'] > 0 || $dateErrors['error_count'] > 0))) {
+            // Fail closed: an unparseable timestamp must never be treated as
+            // proof that a C2B deposit was manual PayBill.
+            return ['ambiguous' => true];
         }
     } catch (Throwable $e) {
-        return null;
+        return ['ambiguous' => true];
     }
 
     $from = clone $transactionDate;
@@ -293,7 +301,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                         $totalSynced++;
                         $transId    = $tx['transactionId'] ?? $tx['TransID'] ?? 'N/A';
                         $transType  = $tx['transactiontype'] ?? 'c2b-paybill';
-                        $transTime  = $tx['trxDate'] ?? $tx['TransTime'] ?? date('Y-m-d H:i:s');
+                        $transTime  = $tx['trxDate'] ?? $tx['TransTime'] ?? '';
                         $grossAmount = floatval($tx['amount'] ?? $tx['TransAmount'] ?? 0);
                         $billRef    = trim($tx['billreference'] ?? $tx['BillRefNumber'] ?? '');
                         $msisdn     = $tx['msisdn'] ?? $tx['MSISDN'] ?? '';
@@ -384,6 +392,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                           );
                                       }
 
+                                      $stkCorrelationUncertain = is_array($stkTopupMatch) && !empty($stkTopupMatch['ambiguous']);
                                       $isStkPayment = ($stkTopupMatch !== null || strpos($typeForPolicy, 'stk') !== false);
                                       // A known receipt or matching STK request must never enter
                                       // the manual-PayBill account-suspension path.
@@ -427,6 +436,9 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                                   $reconciliationStatus = 'awaiting_review';
                                                   $reconciliationReason = 'A top-up record exists for this receipt but is not confirmed complete; manual reconciliation required.';
                                               }
+                                          } elseif ($stkCorrelationUncertain) {
+                                              $reconciliationStatus = 'awaiting_review';
+                                              $reconciliationReason = 'The Safaricom transaction timestamp is missing or invalid; automatic STK/manual PayBill classification and wallet credit are withheld pending review.';
                                           } elseif ($stkTopupMatch !== null) {
                                               $reconciliationStatus = 'awaiting_review';
                                               $reconciliationReason = 'This PayBill transaction matches an AvenPay STK request; awaiting callback/receipt confirmation.';
