@@ -428,6 +428,25 @@ try {
         $remarks = 'AvenPay wallet withdrawal';
         $occasion = 'Withdrawal ' . (int)$row['b2c_transaction_id'];
 
+        $timeoutCallbackUrl = av_callback_url('/b2c/payout/timeout.php', 'b2c_timeout');
+        $resultCallbackUrl = av_callback_url('/b2c/payout/result.php', 'b2c_result');
+        $callbackHost = strtolower((string)parse_url($resultCallbackUrl, PHP_URL_HOST));
+        $callbacksReady = av_callback_token('b2c_timeout') !== ''
+            && av_callback_token('b2c_result') !== ''
+            && filter_var($timeoutCallbackUrl, FILTER_VALIDATE_URL) !== false
+            && filter_var($resultCallbackUrl, FILTER_VALIDATE_URL) !== false
+            && strtolower((string)parse_url($timeoutCallbackUrl, PHP_URL_SCHEME)) === 'https'
+            && strtolower((string)parse_url($resultCallbackUrl, PHP_URL_SCHEME)) === 'https'
+            && $callbackHost === 'avenpay.co.ke';
+
+        if (!$callbacksReady) {
+            $reason = 'Secure HTTPS B2C callback URLs or CALLBACK_SECRET are not configured correctly.';
+            av_b2c_sched_review($conn, $queueId, (int)$row['b2c_transaction_id'], $reason);
+            $summary['review']++;
+            av_log($logName, 'Queue ' . $queueId . ' moved to review: callback configuration is not ready.');
+            continue;
+        }
+
         $payload = [
             'Initiator' => $initiator,
             'SecurityCredential' => $securityCredential,
@@ -436,8 +455,8 @@ try {
             'PartyA' => $shortcode,
             'PartyB' => $phone,
             'Remarks' => $remarks,
-            'QueueTimeOutURL' => av_callback_url('/b2c/payout/timeout.php', 'b2c_timeout'),
-            'ResultURL' => av_callback_url('/b2c/payout/result.php', 'b2c_result'),
+            'QueueTimeOutURL' => $timeoutCallbackUrl,
+            'ResultURL' => $resultCallbackUrl,
             'Occasion' => $occasion
         ];
 
