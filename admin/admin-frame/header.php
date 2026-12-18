@@ -259,6 +259,8 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('daraja_gateways', 'fa-solid fa-network-wired', 'Gateways');
         renderNavLink('fees_manager', 'fa-solid fa-percent', 'Fee Tiers');
         renderNavLink('payout_review', 'fa-solid fa-triangle-exclamation', 'Stuck Payouts');
+        renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
+        renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
         ?>
 
         <!-- NOTIFICATIONS -->
@@ -407,6 +409,8 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('daraja_gateways', 'fa-solid fa-network-wired', 'Gateways');
         renderNavLink('fees_manager', 'fa-solid fa-percent', 'Fee Tiers');
         renderNavLink('payout_review', 'fa-solid fa-triangle-exclamation', 'Stuck Payouts');
+        renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
+        renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
         ?>
 
         <!-- NOTIFICATIONS -->
