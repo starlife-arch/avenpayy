@@ -112,6 +112,7 @@ function av_find_stk_topup_match($conn, $walletId, $senderPhone, $amount, $trans
     }
 
     $from = clone $transactionDate;
+    // Cover the full pull lookback so delayed callbacks are not misclassified as manual deposits.
     $from->modify('-48 hours');
     $to = clone $transactionDate;
     $to->modify('+10 minutes');
