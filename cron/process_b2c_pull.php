@@ -279,6 +279,22 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       $stmtUser->execute();
                                       $userRow = $stmtUser->get_result()->fetch_assoc();
                                       $stmtUser->close();
+                                      $walletReservationActive = (bool) $userRow;
+
+                                      // Preserve account attribution for legacy/inactive IDs,
+                                      // but never treat them as eligible for automatic credit.
+                                      if (!$userRow) {
+                                          $legacyOwnerStmt = $conn->prepare(
+                                              "SELECT id FROM users WHERE wallet_id = ? LIMIT 1 FOR UPDATE"
+                                          );
+                                          $legacyOwnerStmt->bind_param('s', $billRef);
+                                          $legacyOwnerStmt->execute();
+                                          $legacyOwner = $legacyOwnerStmt->get_result()->fetch_assoc();
+                                          $legacyOwnerStmt->close();
+                                          if ($legacyOwner) {
+                                              $userRow = ['id' => (int) $legacyOwner['id']];
+                                          }
+                                      }
 
                                       $userId = $userRow ? (int) $userRow['id'] : null;
                                       $senderPhone = av_phone_normalize_kenya((string) $msisdn);
@@ -287,6 +303,10 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       $reconciliationReason = 'No active approved wallet-ID reservation matches this PayBill reference.';
 
                                       if ($userRow) {
+                                          if (!$walletReservationActive) {
+                                              $reconciliationStatus = 'ineligible';
+                                              $reconciliationReason = 'The wallet reference belongs to an account without a currently active approved wallet-ID reservation.';
+                                          } else {
                                           $typeForPolicy = strtolower((string) $transType);
                                           $isStkPayment = (
                                               strpos($typeForPolicy, 'customerpaybillonline') !== false
@@ -332,6 +352,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                                   $reconciliationStatus = 'ineligible';
                                                   $reconciliationReason = 'Manual PayBill sender is not on this merchant account approved funding-phone list.';
                                               }
+                                          }
                                           }
                                       }
 
