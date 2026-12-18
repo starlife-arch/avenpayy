@@ -300,8 +300,29 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       $userId = $userRow ? (int) $userRow['id'] : null;
                                       $senderPhone = av_phone_normalize_kenya((string) $msisdn);
                                       $walletCreditAllowed = false;
-                                      $isManualPaybill = false;
+                                      $typeForPolicy = strtolower(preg_replace('/[^a-z0-9]/i', '', (string) $transType) ?? '');
+                                      $isStkPayment = (
+                                          strpos($typeForPolicy, 'customerpaybillonline') !== false
+                                          || strpos($typeForPolicy, 'stk') !== false
+                                      );
+                                      $isManualPaybill = !$isStkPayment;
                                       $fundingPhoneApproved = false;
+
+                                      // Determine whether the sender itself is approved even when
+                                      // the wallet reservation is legacy/inactive. Such deposits
+                                      // remain uncredited, but an approved sender is not a mismatch.
+                                      if ($userId !== null && $isManualPaybill && $senderPhone !== null) {
+                                          $fundingPhoneStmt = $conn->prepare(
+                                              "SELECT id FROM approved_funding_phones
+                                               WHERE user_id = ? AND phone_number = ? AND status = 'approved'
+                                               LIMIT 1 FOR UPDATE"
+                                          );
+                                          $fundingPhoneStmt->bind_param('is', $userId, $senderPhone);
+                                          $fundingPhoneStmt->execute();
+                                          $fundingPhoneApproved = (bool) $fundingPhoneStmt->get_result()->fetch_assoc();
+                                          $fundingPhoneStmt->close();
+                                      }
+
                                       $reconciliationStatus = 'unmatched';
                                       $reconciliationReason = 'No active approved wallet-ID reservation matches this PayBill reference.';
 
@@ -310,13 +331,6 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $reconciliationStatus = 'ineligible';
                                               $reconciliationReason = 'The wallet reference belongs to an account without a currently active approved wallet-ID reservation.';
                                           } else {
-                                          $typeForPolicy = strtolower(preg_replace('/[^a-z0-9]/i', '', (string) $transType) ?? '');
-                                          $isStkPayment = (
-                                              strpos($typeForPolicy, 'customerpaybillonline') !== false
-                                              || strpos($typeForPolicy, 'stk') !== false
-                                          );
-                                          $isManualPaybill = !$isStkPayment;
-
                                           if ($senderPhone === null) {
                                               $reconciliationStatus = 'ineligible';
                                               $reconciliationReason = 'Sender phone is missing or is not a valid Kenyan mobile number.';
@@ -336,20 +350,9 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                                   $reconciliationReason = 'STK sender does not match the merchant verified registered phone.';
                                               }
                                           } else {
-                                              $isManualPaybill = true;
                                               // Manual PayBill deposits require an independently
-                                              // approved funding phone for this merchant account.
-                                              $fundingPhoneStmt = $conn->prepare(
-                                                  "SELECT id FROM approved_funding_phones
-                                                   WHERE user_id = ? AND phone_number = ? AND status = 'approved'
-                                                   LIMIT 1 FOR UPDATE"
-                                              );
-                                              $fundingPhoneStmt->bind_param('is', $userId, $senderPhone);
-                                              $fundingPhoneStmt->execute();
-                                              $approvedFundingPhone = $fundingPhoneStmt->get_result()->fetch_assoc();
-                                              $fundingPhoneStmt->close();
-
-                                              if ($approvedFundingPhone) {
+                                              // approved funding phone for wallet credit.
+                                              if ($fundingPhoneApproved) {
                                                   $fundingPhoneApproved = true;
                                                   $walletCreditAllowed = true;
                                                   $reconciliationStatus = 'approved';
@@ -409,7 +412,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                           // from a sender not on its approved funding-phone list
                                           // triggers account-wide suspension. STK mismatches do not
                                           // trigger this PayBill-specific rule.
-                                          if ($isManualPaybill && $walletReservationActive && !$fundingPhoneApproved && $userId !== null) {
+                                          if ($isManualPaybill && !$fundingPhoneApproved && $userId !== null) {
                                               $suspendStmt = $conn->prepare(
                                                   "UPDATE users SET status = 'suspended'
                                                    WHERE id = ? AND LOWER(status) = 'active'
