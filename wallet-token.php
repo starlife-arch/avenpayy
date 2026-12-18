@@ -74,7 +74,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                    )
                  WHERE s.user_id = ? AND ms.status = 'approved'
                  ORDER BY ms.reviewed_at DESC, ms.id DESC
-                 LIMIT 1"
+                 LIMIT 1 FOR UPDATE"
             );
             $screenStmt->bind_param('i', $user_id);
             $screenStmt->execute();
