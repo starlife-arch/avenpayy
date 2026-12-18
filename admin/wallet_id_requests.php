@@ -70,6 +70,15 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                     throw new RuntimeException('This account already has an active wallet ID.');
                 }
 
+                // Approval must be tied to the exact KYC and merchant-name
+                // screening revisions that were current when this request was made.
+                $flags = json_decode((string) ($reservation['flags_json'] ?? ''), true);
+                $kycSubmissionId = is_array($flags) ? (int) ($flags['kyc_submission_id'] ?? 0) : 0;
+                $screeningId = is_array($flags) ? (int) ($flags['merchant_screening_id'] ?? 0) : 0;
+                if ($kycSubmissionId < 1 || $screeningId < 1) {
+                    throw new RuntimeException('The request is missing its KYC or screening reference. Reject it and ask the merchant to submit a new request.');
+                }
+
                 $kycStmt = $conn->prepare(
                     "SELECT id, status FROM merchant_kyc_submissions
                      WHERE user_id = ? ORDER BY version_no DESC LIMIT 1 FOR UPDATE"
@@ -79,31 +88,29 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 $kyc = $kycStmt->get_result()->fetch_assoc();
                 $kycStmt->close();
 
-                if (!$kyc || $kyc['status'] !== 'approved') {
-                    throw new RuntimeException('The latest merchant KYC application is not approved.');
+                if (!$kyc || $kyc['status'] !== 'approved' || (int) $kyc['id'] !== $kycSubmissionId) {
+                    throw new RuntimeException('The latest KYC application is not the approved application linked to this request.');
                 }
 
                 $screenStmt = $conn->prepare(
-                    "SELECT ms.id
-                     FROM settlements s
-                     INNER JOIN merchant_name_screenings ms
-                        ON ms.settlement_id = s.id
+                    "SELECT ms.id, ms.status
+                     FROM merchant_name_screenings ms
+                     INNER JOIN settlements s ON s.id = ms.settlement_id
+                     WHERE s.user_id = ? AND ms.id = ?
                        AND ms.revision_no = (
                            SELECT MAX(ms2.revision_no)
                            FROM merchant_name_screenings ms2
-                           WHERE ms2.settlement_id = s.id
+                           WHERE ms2.settlement_id = ms.settlement_id
                        )
-                     WHERE s.user_id = ? AND ms.status = 'approved'
-                     ORDER BY ms.reviewed_at DESC, ms.id DESC
                      LIMIT 1 FOR UPDATE"
                 );
-                $screenStmt->bind_param('i', $userId);
+                $screenStmt->bind_param('ii', $userId, $screeningId);
                 $screenStmt->execute();
                 $screening = $screenStmt->get_result()->fetch_assoc();
                 $screenStmt->close();
 
-                if (!$screening) {
-                    throw new RuntimeException('No current settlement merchant-name screening is approved.');
+                if (!$screening || $screening['status'] !== 'approved') {
+                    throw new RuntimeException('The linked merchant-name screening is no longer the current approved revision.');
                 }
             }
 
