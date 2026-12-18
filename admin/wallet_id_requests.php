@@ -140,14 +140,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
             $conn->commit();
             $transactionStarted = false;
 
-            $userStmt = $conn->prepare("SELECT email, username FROM users WHERE id = ? LIMIT 1");
-            $userStmt->bind_param('i', $userId);
-            $userStmt->execute();
-            $account = $userStmt->get_result()->fetch_assoc() ?: [];
-            $userStmt->close();
+            try {
+                $userStmt = $conn->prepare("SELECT email, username FROM users WHERE id = ? LIMIT 1");
+                $userStmt->bind_param('i', $userId);
+                $userStmt->execute();
+                $account = $userStmt->get_result()->fetch_assoc() ?: [];
+                $userStmt->close();
 
-            if (!empty($account['email'])) {
-                try {
+                if (!empty($account['email'])) {
                     $subject = $decision === 'approved'
                         ? 'AvenPay wallet ID approved'
                         : 'AvenPay wallet ID request update';
@@ -166,9 +166,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                         'https://avenpay.co.ke/wallet-token.php',
                         'wallet-id-review:' . $reservationId . ':' . $decision
                     );
-                } catch (Throwable $notifyError) {
-                    error_log('AvenPay wallet ID review notification failed for request ' . $reservationId);
                 }
+            } catch (Throwable $notifyError) {
+                error_log('AvenPay wallet ID review notification failed for request ' . $reservationId);
             }
 
             $message = $decision === 'approved'
