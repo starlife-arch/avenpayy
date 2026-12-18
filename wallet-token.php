@@ -122,13 +122,13 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
             $message = 'Your wallet ID request has been submitted for administrator review.';
             $messageType = 'success';
 
-            $userStmt = $conn->prepare("SELECT email, username FROM users WHERE id = ? LIMIT 1");
-            $userStmt->bind_param('i', $user_id);
-            $userStmt->execute();
-            $user = $userStmt->get_result()->fetch_assoc() ?: [];
-            $userStmt->close();
-            if (!empty($user['email'])) {
-                try {
+            try {
+                $userStmt = $conn->prepare("SELECT email, username FROM users WHERE id = ? LIMIT 1");
+                $userStmt->bind_param('i', $user_id);
+                $userStmt->execute();
+                $user = $userStmt->get_result()->fetch_assoc() ?: [];
+                $userStmt->close();
+                if (!empty($user['email'])) {
                     av_notify_lifecycle(
                         (string) $user['email'],
                         (string) ($user['username'] ?? 'Customer'),
@@ -141,9 +141,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                         'https://avenpay.co.ke/wallet-token.php',
                         'wallet-id-request:' . $reservationId
                     );
-                } catch (Throwable $notifyError) {
-                    error_log('AvenPay wallet reservation notification failed for request ' . $reservationId);
                 }
+            } catch (Throwable $notifyError) {
+                error_log('AvenPay wallet reservation notification failed for request ' . $reservationId);
             }
         } catch (Throwable $e) {
             if ($transactionStarted) {
