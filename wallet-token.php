@@ -19,7 +19,7 @@ $csrfToken = $_SESSION['wallet_token_csrf'];
 $message = '';
 $messageType = 'error';
 
-$userQuery = $conn->prepare("SELECT wallet_id, username, email FROM users WHERE id = ? LIMIT 1");
+$userQuery = $conn->prepare("SELECT wallet_id, active_wallet_reservation_id, username, email FROM users WHERE id = ? LIMIT 1");
 $userQuery->bind_param("i", $user_id);
 $userQuery->execute();
 $userData = $userQuery->get_result()->fetch_assoc();
@@ -29,51 +29,44 @@ if (!$userData) {
     http_response_code(404);
     exit('Account not found.');
 }
-$currentWalletId = trim((string) ($userData['wallet_id'] ?? ''));
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && $currentWalletId === '') {
-    $postedToken = (string) ($_POST['csrf_token'] ?? '');
-    $requestedWalletId = strtoupper(trim((string) ($_POST['wallet_id'] ?? '')));
+$legacyWalletId = trim((string) ($userData['wallet_id'] ?? ''));
+$activeWalletId = '';
+$activeReservationId = (int) ($userData['active_wallet_reservation_id'] ?? 0);
 
-    if (!hash_equals($csrfToken, $postedToken)) {
-        $message = 'Your session security check failed. Refresh the page and try again.';
-    } elseif (!preg_match('/^[A-Z0-9]{5,30}$/', $requestedWalletId)) {
-        $message = 'Choose 5–30 letters or numbers. Spaces and symbols are not allowed.';
-    } elseif (str_starts_with($requestedWalletId, 'RK')) {
-        $message = 'Wallet IDs beginning with RK are reserved. Please choose another ID.';
-    } else {
-        // The unique database index is the final protection against simultaneous claims.
-        $saveStmt = $conn->prepare("UPDATE users SET wallet_id = ? WHERE id = ? AND (wallet_id IS NULL OR wallet_id = '')");
-        $saveStmt->bind_param("si", $requestedWalletId, $user_id);
+// A wallet ID is displayed as active only when it is backed by an explicitly
+// approved reservation belonging to this user. Legacy IDs remain historical.
+if ($activeReservationId > 0) {
+    $reservationStmt = $conn->prepare(
+        "SELECT wallet_id FROM wallet_id_reservations
+         WHERE id = ? AND user_id = ? AND status = 'approved'
+         LIMIT 1"
+    );
+    $reservationStmt->bind_param('ii', $activeReservationId, $user_id);
+    $reservationStmt->execute();
+    $reservation = $reservationStmt->get_result()->fetch_assoc();
+    $reservationStmt->close();
 
-        try {
-            if ($saveStmt->execute() && $saveStmt->affected_rows === 1) {
-                $currentWalletId = $requestedWalletId;
-                $message = 'Your wallet ID has been created successfully.';
-                $messageType = 'success';
-                av_notify_lifecycle((string)$userData['email'], (string)$userData['username'], 'Your AvenPay wallet ID was created', 'Wallet ID created successfully', 'A wallet ID has been assigned to your AvenPay account.', ['Wallet ID' => $requestedWalletId, 'Date' => date('d M Y H:i:s T')], 'api', 'Open your wallet token page', 'https://avenpay.co.ke/wallet-token');
-            } else {
-                $refreshStmt = $conn->prepare("SELECT wallet_id FROM users WHERE id = ? LIMIT 1");
-                $refreshStmt->bind_param("i", $user_id);
-                $refreshStmt->execute();
-                $freshUser = $refreshStmt->get_result()->fetch_assoc();
-                $refreshStmt->close();
-                $currentWalletId = trim((string) ($freshUser['wallet_id'] ?? ''));
-                $message = $currentWalletId !== ''
-                    ? 'A wallet ID is already assigned to your account.'
-                    : 'The wallet ID could not be saved. Please try again.';
-                $messageType = $currentWalletId !== '' ? 'success' : 'error';
-            }
-        } catch (mysqli_sql_exception $e) {
-            if ((int) $e->getCode() === 1062) {
-                $message = 'That wallet ID is already taken. Please choose another one.';
-            } else {
-                error_log('Wallet ID assignment failed for user ' . $user_id . ': ' . $e->getMessage());
-                $message = 'We could not create your wallet ID right now. Please try again later.';
-            }
-        }
-        $saveStmt->close();
+    if (
+        $reservation
+        && $legacyWalletId !== ''
+        && hash_equals(
+            strtoupper(trim((string) $reservation['wallet_id'])),
+            strtoupper($legacyWalletId)
+        )
+    ) {
+        $activeWalletId = $legacyWalletId;
     }
+}
+
+$currentWalletId = $activeWalletId;
+
+// Direct wallet-ID creation is intentionally disabled. Wallet IDs are now
+// issued only through the approved KYC, screening and reservation workflow.
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    http_response_code(403);
+    $message = 'Wallet IDs are issued after merchant KYC approval and screening. Submit your merchant application to continue.';
+    $messageType = 'error';
 }
 ?>
 <!DOCTYPE html>
@@ -146,14 +139,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $currentWalletId === '') {
                     <p class="text-[11px] text-slate-500 italic">This wallet ID is permanently assigned to your account and cannot be changed or regenerated.</p>
                 </div>
             <?php else: ?>
-                <form method="POST" action="/wallet-token" class="space-y-3">
-                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
-                    <label for="wallet_id" class="block text-xs font-bold text-slate-700">Choose your wallet ID</label>
-                    <input id="wallet_id" name="wallet_id" type="text" minlength="5" maxlength="30" pattern="[A-Za-z0-9]{5,30}" autocomplete="off" autocapitalize="characters" required placeholder="e.g. AGONPAY2026" class="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-mono uppercase tracking-wide text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-100">
-                    <p class="text-[11px] leading-relaxed text-slate-500">Use 5–30 letters or numbers. Your ID must be unique and cannot begin with RK. Once created, it is permanent.</p>
-                    <button type="submit" class="w-full rounded-xl bg-teal-600 hover:bg-teal-700 px-4 py-3 text-sm font-bold text-white transition">Generate Token</button>
-                </form>
+                <div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900">
+                    <p class="text-sm font-bold">Merchant verification required</p>
+                    <p class="mt-2 text-xs leading-relaxed">
+                        Wallet IDs are no longer generated directly from this page. Existing IDs are retained as historical records,
+                        but are not active until a merchant application is approved, screening is cleared, and a wallet reservation is activated.
+                    </p>
+                    <a href="/kyc/" class="mt-4 inline-flex items-center justify-center rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700">
+                        Start merchant verification
+                    </a>
+                </div>
             <?php endif; ?>
+
 
         </div>
     </main>
