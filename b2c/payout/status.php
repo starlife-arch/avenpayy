@@ -112,7 +112,7 @@ $query = "
            wr.id AS request_id, wr.status AS request_status, wr.due_at
     FROM mpesa_b2c_transactions t
     LEFT JOIN withdrawal_requests wr ON wr.b2c_transaction_id = t.id AND wr.user_id = t.user_id
-    WHERE t.user_id = ? AND (t.conversation_id = ? OR t.originator_conversation_id = ? OR t.transaction_id = ? OR wr.id = ?)
+    WHERE t.user_id = ? AND (t.conversation_id = NULLIF(?, '') OR t.originator_conversation_id = NULLIF(?, '') OR t.transaction_id = NULLIF(?, '') OR wr.id = NULLIF(?, 0))
     LIMIT 1
 ";
 
