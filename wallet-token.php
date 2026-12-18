@@ -297,6 +297,14 @@ $canRequestWalletId = $currentWalletId === ''
                 </div>
             </div>
 
+            <div class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3">
+                <div>
+                    <p class="text-xs font-bold text-slate-800">Manual PayBill funding phones</p>
+                    <p class="mt-1 text-[11px] text-slate-500">Request approval for additional sender numbers before using them to fund your wallet.</p>
+                </div>
+                <a href="/user/funding-phones.php" class="rounded-lg bg-teal-700 px-3 py-2 text-[11px] font-bold text-white hover:bg-teal-800">Manage funding phones</a>
+            </div>
+
             <?php if ($message !== ''): ?>
                 <div class="mb-4 rounded-xl border px-3 py-3 text-xs font-semibold <?= $messageType === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-rose-200 bg-rose-50 text-rose-800' ?>" role="status">
                     <?= htmlspecialchars($message, ENT_QUOTES, 'UTF-8') ?>
