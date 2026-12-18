@@ -124,7 +124,7 @@ if (file_exists($header_path)) include$header_path;
                 <i class="iclass fa-solid fa-money-bill-transfer text-teal-600"></i>
                 <span>B2C Wallet Operations</span>
             </h1>
-            <p class="text-[11px] text-slate-500 mt-0.5">Manage your wallet deposits and instant disbursement payouts</p>
+            <p class="text-[11px] text-slate-500 mt-0.5">Manage wallet deposits and scheduled M-Pesa payouts</p>
         </div>
         <div>
             <a href="/b2c/transactions.php" class="bg-slate-100 hover:bg-slate-200 text-slate-600 px-3 py-1.5 rounded-sm text-xs font-bold transition flex items-center gap-1.5 shadow-md">
@@ -252,7 +252,8 @@ if (file_exists($header_path)) include$header_path;
 
                     <div>
                         <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">Payout Amount (KES)</label>
-                        <input type="number" name="amount" min="10" placeholder="e.g. 1000" required autocomplete="off" class="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-sm text-xs text-slate-700">
+                        <input type="number" name="amount" min="500" step="1" placeholder="e.g. 1000" required autocomplete="off" class="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-sm text-xs text-slate-700">
+                        <p class="mt-1.5 text-[11px] text-slate-500">Minimum KES 500. The wallet reserves the payout amount and fee immediately. Processing is scheduled after two Kenyan working days; weekends and recorded public holidays are excluded.</p>
                     </div>
 
                     <div>
@@ -265,7 +266,7 @@ if (file_exists($header_path)) include$header_path;
                     </div>
 
                     <button type="submit" id="paymentBtn" class="w-full bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white py-2.5 rounded-sm font-bold text-xs uppercase tracking-wider transition shadow-md cursor-pointer flex items-center justify-center gap-2">
-                        <i class="iclass fa-solid fa-paper-plane"></i> Send Disbursement
+                        <i class="iclass fa-solid fa-paper-plane"></i> Schedule Payout
                     </button>
                 </form>
                 <div id="paymentStatus" class="text-center text-xs font-medium pt-1"></div>
@@ -379,23 +380,23 @@ document.getElementById('paymentForm').addEventListener('submit', function(e) {
     .then(d => {
         if (d.status === 'success') {
             statusDiv.className = "mt-3 text-center text-emerald-600 text-xs font-bold";
-            statusDiv.innerText = d.message || "Disbursement sent successfully!";
+            statusDiv.innerText = d.message || "Payout request scheduled.";
             btn.disabled = false;
-            btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Send Disbursement';
+            btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Schedule Payout';
             this.reset();
             setTimeout(() => { location.reload(); }, 2000);
         } else {
             statusDiv.className = "mt-3 text-center text-amber-600 text-xs font-medium";
-            statusDiv.innerText = d.message || "Disbursement failed.";
+            statusDiv.innerText = d.message || "Payout request could not be scheduled.";
             btn.disabled = false;
-            btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Retry Disbursement';
+            btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Schedule Payout';
         }
     })
     .catch(() => {
         statusDiv.className = "mt-3 text-center text-amber-600 text-xs";
         statusDiv.innerText = "Network error. Please try again.";
         btn.disabled = false;
-        btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Retry Disbursement';
+        btn.innerHTML = '<i class="iclass fa-solid fa-paper-plane"></i> Schedule Payout';
     });
 });
 </script>
