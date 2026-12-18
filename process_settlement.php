@@ -112,7 +112,7 @@ try {
         $revisionStmt->close();
 
         $snapshot = $merchant;
-        $nameHash = hash('sha256', $normalizedName);
+        $nameHash = hash('sha256', $snapshot);
         $flags = json_encode([
             'source' => $id ? 'settlement_merchant_name_update' : 'settlement_created',
             'requires_manual_review' => true
