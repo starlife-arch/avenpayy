@@ -153,6 +153,34 @@ if (
 
     $newStatus = strtolower((string)$targetUser['status']) === 'active' ? 'suspended' : 'active';
 
+    // Automatic PayBill suspensions must be resolved through the dedicated
+    // MFA-gated review page with a recorded decision and mandatory reason.
+    if ($newStatus === 'active') {
+        $pendingSuspensionStmt = $conn->prepare(
+            "SELECT id FROM paybill_account_suspensions
+             WHERE user_id = ? AND review_status = 'pending_review'
+             ORDER BY created_at ASC LIMIT 1"
+        );
+        if (!$pendingSuspensionStmt) {
+            http_response_code(500);
+            echo json_encode(['status' => 'error', 'message' => 'Could not verify pending funding reviews.']);
+            exit();
+        }
+        $pendingSuspensionStmt->bind_param('i', $userId);
+        $pendingSuspensionStmt->execute();
+        $pendingSuspension = $pendingSuspensionStmt->get_result()->fetch_assoc();
+        $pendingSuspensionStmt->close();
+
+        if ($pendingSuspension) {
+            http_response_code(409);
+            echo json_encode([
+                'status' => 'error',
+                'message' => 'This account has a pending PayBill funding suspension. Complete its review at funding suspension review before reactivating it.',
+            ]);
+            exit();
+        }
+    }
+
     $updateStmt = $conn->prepare("
         UPDATE users
         SET status = CASE

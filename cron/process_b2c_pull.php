@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../lib/cron_guard.php';
 av_cron_guard();
 require_once __DIR__ . '/../lib/ledger.php';
+require_once __DIR__ . '/../lib/phone_verification.php';
+require_once __DIR__ . '/../lib/notifications.php';
 require_once __DIR__ . '/../lib/logger.php';
 require_once __DIR__ . '/../database_config/env.php';
 require_once __DIR__ . '/../lib/daraja_environment.php';
@@ -83,6 +85,76 @@ function getTransactionFee($conn, $serviceType, $amount) {
         }
     }
     return 0.00;
+}
+
+
+/**
+ * Correlate a pulled C2B transaction with an AvenPay STK request.
+ * Any tuple match is held for review, never automatically credited or suspended.
+ */
+function av_find_stk_topup_match($conn, $walletId, $senderPhone, $amount, $transactionTime) {
+    $normalizedSender = av_phone_normalize_kenya((string) $senderPhone);
+    if (trim((string) $walletId) === '') {
+        return null;
+    }
+
+    try {
+        $timezone = new DateTimeZone('Africa/Nairobi');
+        $rawTime = trim((string) $transactionTime);
+        $digits = preg_replace('/[^0-9]/', '', $rawTime);
+        if (strlen($digits) === 14) {
+            $transactionDate = DateTime::createFromFormat('!YmdHis', $digits, $timezone);
+        } elseif (preg_match('/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/', $rawTime)) {
+            $transactionDate = DateTime::createFromFormat('!Y-m-d H:i:s', $rawTime, $timezone);
+        } else {
+            $transactionDate = false;
+        }
+        $dateErrors = DateTime::getLastErrors();
+        if (!$transactionDate || ($dateErrors !== false && ($dateErrors['warning_count'] > 0 || $dateErrors['error_count'] > 0))) {
+            // Fail closed: an unparseable timestamp must never be treated as
+            // proof that a C2B deposit was manual PayBill.
+            return ['ambiguous' => true];
+        }
+    } catch (Throwable $e) {
+        return ['ambiguous' => true];
+    }
+
+    $from = clone $transactionDate;
+    // Cover the full pull lookback so delayed callbacks are not misclassified as manual deposits.
+    $from->modify('-48 hours');
+    $to = clone $transactionDate;
+    $to->modify('+10 minutes');
+    $lowerAmount = max(0, (float) $amount - 0.01);
+    $upperAmount = (float) $amount + 0.01;
+    $fromText = $from->format('Y-m-d H:i:s');
+    $toText = $to->format('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare(
+        "SELECT id, status, receipt_number, result_code, phone_number, created_at
+         FROM b2c_topup_transactions
+         WHERE wallet_id = ?
+           AND amount BETWEEN ? AND ?
+           AND created_at BETWEEN ? AND ?
+           AND LOWER(status) IN ('pending', 'completed', 'success')
+         ORDER BY created_at DESC
+         LIMIT 25"
+    );
+    if (!$stmt) {
+        throw new RuntimeException('Could not inspect STK requests for PayBill correlation.');
+    }
+    $stmt->bind_param('sddss', $walletId, $lowerAmount, $upperAmount, $fromText, $toText);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $match = null;
+    while ($row = $result->fetch_assoc()) {
+        $candidatePhone = av_phone_normalize_kenya((string) ($row['phone_number'] ?? ''));
+        if ($normalizedSender === null || ($candidatePhone !== null && hash_equals($normalizedSender, $candidatePhone))) {
+            $match = $row;
+            break;
+        }
+    }
+    $stmt->close();
+    return $match;
 }
 
 // 2. Fetch gateways from daraja_gateways with valid initiator credentials present (ignoring is_active status)
@@ -228,8 +300,10 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                     foreach ($batch as $tx) {
                         $totalSynced++;
                         $transId    = $tx['transactionId'] ?? $tx['TransID'] ?? 'N/A';
-                        $transType  = $tx['transactiontype'] ?? 'c2b-paybill';
-                        $transTime  = $tx['trxDate'] ?? $tx['TransTime'] ?? date('Y-m-d H:i:s');
+                        $transType  = isset($tx['transactiontype']) && is_scalar($tx['transactiontype'])
+                            ? trim((string) $tx['transactiontype'])
+                            : '';
+                        $transTime  = $tx['trxDate'] ?? $tx['TransTime'] ?? '';
                         $grossAmount = floatval($tx['amount'] ?? $tx['TransAmount'] ?? 0);
                         $billRef    = trim($tx['billreference'] ?? $tx['BillRefNumber'] ?? '');
                         $msisdn     = $tx['msisdn'] ?? $tx['MSISDN'] ?? '';
@@ -260,30 +334,293 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                   try {
                                       $conn->begin_transaction();
 
-                                      $stmtUser = $conn->prepare("SELECT id FROM users WHERE wallet_id = ? LIMIT 1 FOR UPDATE");
+                                      // Only a currently active, explicitly approved reservation
+                                      // can receive a PayBill wallet credit. Legacy wallet_id values
+                                      // are intentionally not sufficient.
+                                      $stmtUser = $conn->prepare(
+                                          "SELECT u.id, r.wallet_id, u.username, u.email
+                                           FROM users u
+                                           INNER JOIN wallet_id_reservations r
+                                             ON r.id = u.active_wallet_reservation_id
+                                            AND r.user_id = u.id
+                                            AND r.status = 'approved'
+                                            AND u.wallet_id = r.wallet_id
+                                           WHERE u.wallet_id = ?
+                                           LIMIT 1 FOR UPDATE"
+                                      );
                                       $stmtUser->bind_param("s", $billRef);
                                       $stmtUser->execute();
-                                      $resUser = $stmtUser->get_result();
-                                      $userRow = $resUser->fetch_assoc();
+                                      $userRow = $stmtUser->get_result()->fetch_assoc();
                                       $stmtUser->close();
+                                      $walletReservationActive = (bool) $userRow;
 
-                                      if (!$userRow) {
-                                          $conn->commit();
-                                          $walletCreditedStatus = "<span style='color: orange;'>Wallet not available</span>";
+                                      // Preserve account attribution for legacy/inactive IDs,
+                                      // but never treat them as eligible for automatic credit.
+                                      if (!$userRow && trim((string) $billRef) !== '') {
+                                          $legacyOwnerStmt = $conn->prepare(
+                                              "SELECT id FROM users WHERE wallet_id = ? LIMIT 1 FOR UPDATE"
+                                          );
+                                          $legacyOwnerStmt->bind_param('s', $billRef);
+                                          $legacyOwnerStmt->execute();
+                                          $legacyOwner = $legacyOwnerStmt->get_result()->fetch_assoc();
+                                          $legacyOwnerStmt->close();
+                                          if ($legacyOwner) {
+                                              $userRow = ['id' => (int) $legacyOwner['id']];
+                                          }
+                                      }
+
+                                      $userId = $userRow ? (int) $userRow['id'] : null;
+                                      $senderPhone = av_phone_normalize_kenya((string) $msisdn);
+                                      $walletCreditAllowed = false;
+                                      $alreadyCreditedStkReceipt = false;
+                                      $typeForPolicy = strtolower(preg_replace('/[^a-z0-9]/i', '', (string) $transType) ?? '');
+                                      $stkTopupMatch = null;
+                                      $receiptTopupMatch = null;
+
+                                      if ($userRow) {
+                                          $receiptStmt = $conn->prepare(
+                                              "SELECT id, status, result_code
+                                               FROM b2c_topup_transactions
+                                               WHERE receipt_number = ?
+                                               LIMIT 1 FOR UPDATE"
+                                          );
+                                          $receiptStmt->bind_param('s', $transId);
+                                          $receiptStmt->execute();
+                                          $receiptTopupMatch = $receiptStmt->get_result()->fetch_assoc();
+                                          $receiptStmt->close();
+
+                                          $stkTopupMatch = av_find_stk_topup_match(
+                                              $conn, $billRef, $msisdn, $grossAmount, $transTime
+                                          );
+                                      }
+
+                                      $transactionTypeMissing = ($typeForPolicy === '');
+                                      $stkCorrelationUncertain = $transactionTypeMissing
+                                          || (is_array($stkTopupMatch) && !empty($stkTopupMatch['ambiguous']));
+                                      $isStkPayment = ($stkTopupMatch !== null || strpos($typeForPolicy, 'stk') !== false);
+                                      // A known receipt or matching STK request must never enter
+                                      // the manual-PayBill account-suspension path.
+                                      // If transaction time is missing or malformed, the
+                                      // C2B pull record cannot safely distinguish manual PayBill
+                                      // from an STK deposit. Do not credit or auto-suspend it.
+                                      $isManualPaybill = !$isStkPayment
+                                          && !$receiptTopupMatch
+                                          && !$stkCorrelationUncertain;
+                                      $fundingPhoneApproved = false;
+
+                                      // Determine whether the sender itself is approved even when
+                                      // the wallet reservation is legacy/inactive. Such deposits
+                                      // remain uncredited, but an approved sender is not a mismatch.
+                                      if ($userId !== null && $isManualPaybill && $senderPhone !== null) {
+                                          $fundingPhoneStmt = $conn->prepare(
+                                              "SELECT id FROM approved_funding_phones
+                                               WHERE user_id = ? AND phone_number = ? AND status = 'approved'
+                                               LIMIT 1 FOR UPDATE"
+                                          );
+                                          $fundingPhoneStmt->bind_param('is', $userId, $senderPhone);
+                                          $fundingPhoneStmt->execute();
+                                          $fundingPhoneApproved = (bool) $fundingPhoneStmt->get_result()->fetch_assoc();
+                                          $fundingPhoneStmt->close();
+                                      }
+
+                                      $reconciliationStatus = 'unmatched';
+                                      $reconciliationReason = 'No active approved wallet-ID reservation matches this PayBill reference.';
+
+                                      if ($userRow) {
+                                          if (!$walletReservationActive) {
+                                              $reconciliationStatus = 'ineligible';
+                                              $reconciliationReason = 'The wallet reference belongs to an account without a currently active approved wallet-ID reservation.';
+                                          } else {
+                                          if ($receiptTopupMatch) {
+                                              $receiptStatus = strtolower((string) ($receiptTopupMatch['status'] ?? ''));
+                                              $receiptComplete = (
+                                                  in_array($receiptStatus, ['completed', 'success'], true)
+                                                  || (string) ($receiptTopupMatch['result_code'] ?? '') === '0'
+                                              );
+                                              if ($receiptComplete) {
+                                                  $alreadyCreditedStkReceipt = true;
+                                                  $reconciliationStatus = 'credited';
+                                                  $reconciliationReason = 'This receipt is already recorded by an STK top-up callback; duplicate wallet credit skipped.';
+                                              } else {
+                                                  $reconciliationStatus = 'awaiting_review';
+                                                  $reconciliationReason = 'A top-up record exists for this receipt but is not confirmed complete; manual reconciliation required.';
+                                              }
+                                          } elseif ($stkCorrelationUncertain) {
+                                              $reconciliationStatus = 'awaiting_review';
+                                              $reconciliationReason = 'The Safaricom transaction timestamp is missing or invalid; automatic STK/manual PayBill classification and wallet credit are withheld pending review.';
+                                          } elseif ($stkTopupMatch !== null) {
+                                              $reconciliationStatus = 'awaiting_review';
+                                              $reconciliationReason = 'This PayBill transaction matches an AvenPay STK request; awaiting callback/receipt confirmation.';
+                                          } elseif ($senderPhone === null) {
+                                              $reconciliationStatus = 'ineligible';
+                                              $reconciliationReason = 'Sender phone is missing or is not a valid Kenyan mobile number.';
+                                          } elseif ($isStkPayment) {
+                                              // STK wallet top-ups remain restricted to the verified
+                                              // registered phone; additional funding-phone approvals
+                                              // do not bypass the STK registered-phone rule.
+                                              $phoneState = av_phone_verification_state($conn, $userId);
+                                              $registeredPhone = av_phone_normalize_kenya((string) ($phoneState['phone'] ?? ''));
+                                              if (!empty($phoneState['verified']) && $registeredPhone !== null
+                                                  && hash_equals($registeredPhone, $senderPhone)) {
+                                                  $walletCreditAllowed = true;
+                                                  $reconciliationStatus = 'approved';
+                                                  $reconciliationReason = 'STK sender matches the merchant verified registered phone.';
+                                              } else {
+                                                  $reconciliationStatus = 'ineligible';
+                                                  $reconciliationReason = 'STK sender does not match the merchant verified registered phone.';
+                                              }
+                                          } else {
+                                              // Manual PayBill deposits require an independently
+                                              // approved funding phone for wallet credit.
+                                              if ($fundingPhoneApproved) {
+                                                  $fundingPhoneApproved = true;
+                                                  $walletCreditAllowed = true;
+                                                  $reconciliationStatus = 'approved';
+                                                  $reconciliationReason = 'Manual PayBill sender matches an approved funding phone.';
+                                              } else {
+                                                  $reconciliationStatus = 'ineligible';
+                                                  $reconciliationReason = 'Manual PayBill sender is not on this merchant account approved funding-phone list.';
+                                              }
+                                          }
+                                          }
+                                      }
+
+                                      // The unique transaction reference makes this decision idempotent.
+                                      // Existing reconciliation records are never silently re-approved.
+                                      if ($userId === null) {
+                                          $reconInsert = $conn->prepare(
+                                              "INSERT IGNORE INTO paybill_reconciliation
+                                               (trans_id, user_id, wallet_id_received, sender_phone, amount, credit_status, reason)
+                                               VALUES (?, NULL, ?, ?, ?, ?, ?)"
+                                          );
+                                          $reconInsert->bind_param(
+                                              'sssdss',
+                                              $transId,
+                                              $billRef,
+                                              $msisdn,
+                                              $grossAmount,
+                                              $reconciliationStatus,
+                                              $reconciliationReason
+                                          );
                                       } else {
-                                          $stmtCheck = $conn->prepare("SELECT id FROM b2c_topup_transactions WHERE receipt_number = ? LIMIT 1 FOR UPDATE");
+                                          $reconInsert = $conn->prepare(
+                                              "INSERT IGNORE INTO paybill_reconciliation
+                                               (trans_id, user_id, wallet_id_received, sender_phone, amount, credit_status, reason)
+                                               VALUES (?, ?, ?, ?, ?, ?, ?)"
+                                          );
+                                          $reconInsert->bind_param(
+                                              'sissdss',
+                                              $transId,
+                                              $userId,
+                                              $billRef,
+                                              $msisdn,
+                                              $grossAmount,
+                                              $reconciliationStatus,
+                                              $reconciliationReason
+                                          );
+                                      }
+                                      $reconInsert->execute();
+                                      $newReconciliation = ($reconInsert->affected_rows === 1);
+                                      $reconInsert->close();
+
+                                      if (!$newReconciliation) {
+                                          $conn->commit();
+                                          $walletCreditedStatus = "<span style='color: blue;'>Already reconciled; no repeat credit</span>";
+                                      } elseif ($alreadyCreditedStkReceipt) {
+                                          $markExistingStk = $conn->prepare(
+                                              "UPDATE paybill_reconciliation
+                                               SET credit_status = 'credited', credited_at = NOW(), reason = ?
+                                               WHERE trans_id = ? AND credit_status = 'credited'"
+                                          );
+                                          $existingStkReason = 'STK callback already credited this receipt; no pull credit applied.';
+                                          $markExistingStk->bind_param('ss', $existingStkReason, $transId);
+                                          $markExistingStk->execute();
+                                          $markExistingStk->close();
+                                          $conn->commit();
+                                          $walletCreditedStatus = "<span style='color: blue;'>STK callback already credited; duplicate skipped</span>";
+                                      } elseif (!$walletCreditAllowed) {
+                                          $accountSuspendedForPaybill = false;
+                                          // An identified merchant making a manual PayBill deposit
+                                          // from a sender not on its approved funding-phone list
+                                          // triggers account-wide suspension. STK mismatches do not
+                                          // trigger this PayBill-specific rule.
+                                          if ($isManualPaybill && !$fundingPhoneApproved && $userId !== null) {
+                                              $suspendStmt = $conn->prepare(
+                                                  "UPDATE users SET status = 'suspended'
+                                                   WHERE id = ? AND LOWER(status) = 'active'
+                                                   LIMIT 1"
+                                              );
+                                              $suspendStmt->bind_param('i', $userId);
+                                              if (!$suspendStmt->execute()) {
+                                                  throw new RuntimeException('Could not suspend account after unapproved PayBill funding.');
+                                              }
+                                              // Restore is permitted only when this specific event
+                                              // actually changed an active account to suspended.
+                                              $suspensionApplied = ($suspendStmt->affected_rows === 1);
+                                              $suspendStmt->close();
+
+                                              $suspensionReason = 'Manual PayBill deposit received from a phone number that is not approved for this merchant account.';
+                                              $auditStmt = $conn->prepare(
+                                                  "INSERT IGNORE INTO paybill_account_suspensions
+                                                   (user_id, trans_id, sender_phone, wallet_id_received, reason, suspension_applied)
+                                                   VALUES (?, ?, ?, ?, ?, ?)"
+                                              );
+                                              $auditStmt->bind_param('issssi', $userId, $transId, $msisdn, $billRef, $suspensionReason, $suspensionApplied);
+                                              if (!$auditStmt->execute()) {
+                                                  throw new RuntimeException('Could not record the PayBill account suspension audit event.');
+                                              }
+                                              $auditStmt->close();
+                                              $accountSuspendedForPaybill = $suspensionApplied;
+                                          }
+                                          $conn->commit();
+                                          if ($accountSuspendedForPaybill && isset($userRow['email'], $userRow['username']) && filter_var((string) $userRow['email'], FILTER_VALIDATE_EMAIL)) {
+                                              av_notify_lifecycle(
+                                                  (string) $userRow['email'],
+                                                  (string) $userRow['username'],
+                                                  'Your AvenPay account has been suspended for a funding review',
+                                                  'Account suspended for funding review',
+                                                  'A manual PayBill deposit was received from a phone number that is not approved for your merchant account. The deposit was not credited. Contact AvenPay Support and complete the review before account access can be restored.',
+                                                  ['PayBill receipt' => (string) $transId, 'Sender phone' => (string) ($senderPhone ?? 'Unavailable')],
+                                                  'security',
+                                                  'Contact AvenPay Support',
+                                                  'https://avenpay.co.ke/contact',
+                                                  'paybill-auto-suspension-' . (string) $transId
+                                              );
+                                          }
+                                          $walletCreditedStatus = "<span style='color: orange;'>Not credited; account suspended for funding review</span>";
+                                      } else {
+                                          $stmtCheck = $conn->prepare(
+                                              "SELECT id, status, result_code
+                                               FROM b2c_topup_transactions
+                                               WHERE receipt_number = ?
+                                               LIMIT 1 FOR UPDATE"
+                                          );
                                           $stmtCheck->bind_param("s", $transId);
                                           $stmtCheck->execute();
-                                          $resCheck = $stmtCheck->get_result();
-                                          $existingTopup = $resCheck->fetch_assoc();
+                                          $existingTopup = $stmtCheck->get_result()->fetch_assoc();
                                           $stmtCheck->close();
 
                                           if ($existingTopup) {
+                                              $existingIsComplete = (
+                                                  strtolower((string) ($existingTopup['status'] ?? '')) === 'completed'
+                                                  || strtolower((string) ($existingTopup['status'] ?? '')) === 'success'
+                                                  || (string) ($existingTopup['result_code'] ?? '') === '0'
+                                              );
+                                              $finalStatus = $existingIsComplete ? 'credited' : 'awaiting_review';
+                                              $finalReason = $existingIsComplete
+                                                  ? 'A completed top-up record already exists for this receipt; duplicate credit skipped.'
+                                                  : 'A non-completed top-up record already exists for this receipt; manual reconciliation required.';
+                                              $updateRecon = $conn->prepare(
+                                                  "UPDATE paybill_reconciliation
+                                                   SET credit_status = ?, reason = ?, credited_at = IF(? = 'credited', NOW(), credited_at)
+                                                   WHERE trans_id = ?"
+                                              );
+                                              $updateRecon->bind_param('ssss', $finalStatus, $finalReason, $finalStatus, $transId);
+                                              $updateRecon->execute();
+                                              $updateRecon->close();
                                               $conn->commit();
-                                              $walletCreditedStatus = "<span style='color: blue;'>Already Processed</span>";
+                                              $walletCreditedStatus = "<span style='color: blue;'>Existing receipt; duplicate credit skipped</span>";
                                           } else {
-                                              $userId = (int)$userRow['id'];
-
                                               if ($netCreditAmount <= 0) {
                                                   throw new RuntimeException("Net credit is not positive.");
                                               }
@@ -291,7 +628,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $insertTopup = $conn->prepare("
                                                   INSERT INTO b2c_topup_transactions
                                                   (user_id, wallet_id, checkout_request_id, merchant_request_id, phone_number, amount, status, receipt_number, result_code, result_desc, created_at)
-                                                  VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, 0, 'Auto-credited via Gateway Pull Sync', NOW())
+                                                  VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, 0, 'Auto-credited via approved PayBill funding policy', NOW())
                                               ");
                                               $checkoutReqId = 'PULL_' . $transId;
                                               $merchantReqId = 'PULL_API';
@@ -303,18 +640,33 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $applied = av_wallet_apply(
                                                   $conn,
                                                   $userId,
-                                                  (float)$netCreditAmount,
+                                                  (float) $netCreditAmount,
                                                   'topup_credit',
                                                   'pull',
-                                                  (string)$transId,
-                                                  'Gateway pull credit ' . $transId,
+                                                  (string) $transId,
+                                                  'Approved funding phone pull credit ' . $transId,
                                                   false,
                                                   $why
                                               );
-
                                               if (!$applied) {
                                                   throw new RuntimeException("Wallet credit rejected: " . ($why ?? 'unknown'));
                                               }
+
+                                              $markCredited = $conn->prepare(
+                                                  "UPDATE paybill_reconciliation
+                                                   SET credit_status = 'credited', credited_at = NOW(),
+                                                       credit_attempts = credit_attempts + 1,
+                                                       reason = ?
+                                                   WHERE trans_id = ? AND credit_status = 'approved'"
+                                              );
+                                              $creditedReason = 'Eligible sender verified; wallet ledger credit committed.';
+                                              $markCredited->bind_param('ss', $creditedReason, $transId);
+                                              $markCredited->execute();
+                                              if ($markCredited->affected_rows !== 1) {
+                                                  $markCredited->close();
+                                                  throw new RuntimeException('PayBill reconciliation state could not be finalized.');
+                                              }
+                                              $markCredited->close();
 
                                               $conn->commit();
                                               $totalCredited++;
