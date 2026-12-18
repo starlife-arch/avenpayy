@@ -304,6 +304,7 @@ $totalAccounts = $countStmt->get_result()->fetch_assoc()['total'];
             </div>
             <form id="settlementForm" action="process_settlement.php" method="POST" class="space-y-3">
                 <input type="hidden" name="id" id="hiddenId">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($apiKeyCsrf, ENT_QUOTES, 'UTF-8') ?>">
                 <input type="hidden" name="type" id="hiddenType" value="paybill">
                 
                 <div class="flex gap-1 p-1 bg-slate-50/80 border border-slate-200/80 rounded-xl mb-3">
