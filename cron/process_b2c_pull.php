@@ -404,6 +404,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                           $conn->commit();
                                           $walletCreditedStatus = "<span style='color: blue;'>Already reconciled; no repeat credit</span>";
                                       } elseif (!$walletCreditAllowed) {
+                                          $accountSuspendedForPaybill = false;
                                           // An identified merchant making a manual PayBill deposit
                                           // from a sender not on its approved funding-phone list
                                           // triggers account-wide suspension. STK mismatches do not
@@ -431,9 +432,10 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                                   throw new RuntimeException('Could not record the PayBill account suspension audit event.');
                                               }
                                               $auditStmt->close();
+                                              $accountSuspendedForPaybill = true;
                                           }
                                           $conn->commit();
-                                          if (isset($userRow['email'], $userRow['username']) && filter_var((string) $userRow['email'], FILTER_VALIDATE_EMAIL)) {
+                                          if ($accountSuspendedForPaybill && isset($userRow['email'], $userRow['username']) && filter_var((string) $userRow['email'], FILTER_VALIDATE_EMAIL)) {
                                               av_notify_lifecycle(
                                                   (string) $userRow['email'],
                                                   (string) $userRow['username'],
