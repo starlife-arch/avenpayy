@@ -61,13 +61,17 @@ function av_recon_has_stk_candidate(
     $digits = preg_replace('/[^0-9]/', '', $transactionTime);
     try {
         $timezone = new DateTimeZone('Africa/Nairobi');
+        $rawTime = trim($transactionTime);
         if (strlen($digits) === 14) {
             $transactionDate = DateTimeImmutable::createFromFormat('!YmdHis', $digits, $timezone);
-            if (!$transactionDate) {
-                throw new RuntimeException('Invalid M-Pesa transaction timestamp.');
-            }
+        } elseif (preg_match('/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/', $rawTime)) {
+            $transactionDate = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $rawTime, $timezone);
         } else {
-            $transactionDate = new DateTimeImmutable($transactionTime, $timezone);
+            $transactionDate = false;
+        }
+        $dateErrors = DateTimeImmutable::getLastErrors();
+        if (!$transactionDate || ($dateErrors !== false && ($dateErrors['warning_count'] > 0 || $dateErrors['error_count'] > 0))) {
+            throw new RuntimeException('Invalid M-Pesa transaction timestamp.');
         }
     } catch (Throwable $e) {
         throw new RuntimeException('Could not safely compare the PayBill transaction time against pending STK requests.');
@@ -168,7 +172,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 }
 
                 $userStmt = $conn->prepare(
-                    "SELECT u.id, u.wallet_id, u.active_wallet_reservation_id,
+                    "SELECT u.id, u.wallet_id, u.status AS account_status, u.active_wallet_reservation_id,
                             r.wallet_id AS reserved_wallet_id, r.status AS reservation_status
                      FROM users u
                      INNER JOIN wallet_id_reservations r
@@ -181,7 +185,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 $user = $userStmt->get_result()->fetch_assoc();
                 $userStmt->close();
 
-                if (!$user || $user['reservation_status'] !== 'approved'
+                if (!$user || strtolower((string) ($user['account_status'] ?? '')) !== 'active') {
+                    throw new RuntimeException('The customer account must be active before a manual PayBill reconciliation credit can be approved.');
+                }
+                if ($user['reservation_status'] !== 'approved'
                     || !hash_equals((string) $user['wallet_id'], (string) $user['reserved_wallet_id'])
                     || !hash_equals((string) $user['wallet_id'], $walletRef)) {
                     throw new RuntimeException('The customer no longer has an active approved reservation matching this PayBill reference.');
