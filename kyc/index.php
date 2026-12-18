@@ -86,41 +86,88 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 'proof_of_address' => 'Proof of address',
                 'other' => 'Other supporting document',
             ];
-            $upload = $_FILES['kyc_document'] ?? null;
-            $uploadError = is_array($upload) ? (int) ($upload['error'] ?? UPLOAD_ERR_NO_FILE) : UPLOAD_ERR_NO_FILE;
-            $documentType = trim((string) ($_POST['document_type'] ?? ''));
-            if (!$upload || $uploadError !== UPLOAD_ERR_OK || !isset($upload['tmp_name'])
-                || !is_uploaded_file((string) $upload['tmp_name'])
-                || !isset($uploadSpecs[$documentType])) {
-                $message = 'Upload one supporting document and select its document type.';
-            } elseif ((int) ($upload['size'] ?? 0) < 1 || (int) $upload['size'] > 8 * 1024 * 1024) {
-                $message = 'Each document must be smaller than 8 MB.';
-            } else {
-                $originalName = basename((string) ($upload['name'] ?? 'document'));
-                $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-                $allowedMime = [
-                    'pdf' => ['application/pdf'],
-                    'jpg' => ['image/jpeg'],
-                    'jpeg' => ['image/jpeg'],
-                    'png' => ['image/png'],
-                ];
-                $finfo = new finfo(FILEINFO_MIME_TYPE);
-                $mime = (string) $finfo->file((string) $upload['tmp_name']);
-                $pdfValid = $extension !== 'pdf'
-                    || strncmp((string) file_get_contents((string) $upload['tmp_name'], false, null, 0, 5), '%PDF-', 5) === 0;
-                $imageValid = !in_array($extension, ['jpg', 'jpeg', 'png'], true)
-                    || @getimagesize((string) $upload['tmp_name']) !== false;
+            $uploads = $_FILES['kyc_documents'] ?? null;
+            $documentTypes = $_POST['document_types'] ?? [];
+            $preparedDocuments = [];
+            $movedFiles = [];
+            $uploadErrors = [];
+            $allowedMime = [
+                'pdf' => ['application/pdf'],
+                'jpg' => ['image/jpeg'],
+                'jpeg' => ['image/jpeg'],
+                'png' => ['image/png'],
+            ];
 
-                if (!isset($allowedMime[$extension])
-                    || !in_array($mime, $allowedMime[$extension], true)
-                    || !$pdfValid || !$imageValid) {
-                    $message = 'Only valid PDF, JPG and PNG documents are accepted.';
+            if (!is_array($uploads) || !is_array($uploads['name'] ?? null)
+                || !is_array($uploads['tmp_name'] ?? null) || !is_array($uploads['error'] ?? null)
+                || !is_array($uploads['size'] ?? null) || !is_array($documentTypes)
+                || count($uploads['name']) !== count($documentTypes)
+                || count($uploads['name']) > 6) {
+                $message = 'Please use the document upload fields provided and submit no more than six documents.';
+            } else {
+                $finfo = new finfo(FILEINFO_MIME_TYPE);
+                $totalBytes = 0;
+                foreach ($uploads['name'] as $index => $rawName) {
+                    $uploadError = (int) ($uploads['error'][$index] ?? UPLOAD_ERR_NO_FILE);
+                    if ($uploadError === UPLOAD_ERR_NO_FILE) {
+                        continue;
+                    }
+                    if ($uploadError !== UPLOAD_ERR_OK) {
+                        $uploadErrors[] = 'One of the selected documents could not be uploaded.';
+                        break;
+                    }
+
+                    $tmpName = $uploads['tmp_name'][$index] ?? '';
+                    $fileSize = (int) ($uploads['size'][$index] ?? 0);
+                    $documentType = is_string($documentTypes[$index] ?? null)
+                        ? trim($documentTypes[$index])
+                        : '';
+                    if (!is_string($tmpName) || $tmpName === '' || !is_uploaded_file($tmpName)
+                        || $fileSize < 1 || $fileSize > 8 * 1024 * 1024
+                        || !isset($uploadSpecs[$documentType])) {
+                        $uploadErrors[] = 'Each selected document needs a valid type and must be smaller than 8 MB.';
+                        break;
+                    }
+
+                    $originalName = basename((string) $rawName);
+                    $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+                    $mime = (string) $finfo->file($tmpName);
+                    $pdfValid = $extension !== 'pdf'
+                        || strncmp((string) file_get_contents($tmpName, false, null, 0, 5), '%PDF-', 5) === 0;
+                    $imageValid = !in_array($extension, ['jpg', 'jpeg', 'png'], true)
+                        || @getimagesize($tmpName) !== false;
+                    if (!isset($allowedMime[$extension])
+                        || !in_array($mime, $allowedMime[$extension], true)
+                        || !$pdfValid || !$imageValid) {
+                        $uploadErrors[] = 'Only valid PDF, JPG and PNG documents are accepted.';
+                        break;
+                    }
+
+                    $totalBytes += $fileSize;
+                    if ($totalBytes > 30 * 1024 * 1024) {
+                        $uploadErrors[] = 'The combined size of all documents must not exceed 30 MB.';
+                        break;
+                    }
+
+                    $preparedDocuments[] = [
+                        'tmp_name' => $tmpName,
+                        'document_type' => $documentType,
+                        'original_filename' => mb_substr($originalName, 0, 255),
+                        'extension' => $extension,
+                        'mime' => $mime,
+                        'file_size_bytes' => $fileSize,
+                    ];
+                }
+
+                if (!$uploadErrors && count($preparedDocuments) < 1) {
+                    $uploadErrors[] = 'Upload at least one supporting document.';
+                }
+
+                if ($uploadErrors) {
+                    $message = $uploadErrors[0];
                 } else {
                     $privateRoot = dirname(rtrim((string) $_SERVER['DOCUMENT_ROOT'], '/')) . '/avenpay_private/kyc';
                     $userDirectory = $privateRoot . '/' . $userId;
-                    $storageKey = bin2hex(random_bytes(24)) . '.' . $extension;
-                    $target = $userDirectory . '/' . $storageKey;
-                    $moved = false;
 
                     if (!is_dir($userDirectory) && !mkdir($userDirectory, 0700, true) && !is_dir($userDirectory)) {
                         $message = 'Secure document storage is unavailable. Please try again later.';
@@ -128,13 +175,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                         @chmod($privateRoot, 0700);
                         @chmod(dirname($userDirectory), 0700);
                         @chmod($userDirectory, 0700);
-                        if (!move_uploaded_file((string) $upload['tmp_name'], $target)) {
-                            $message = 'The document could not be stored securely.';
-                        } else {
-                            $moved = true;
-                            @chmod($target, 0600);
-                            $sha256 = hash_file('sha256', $target);
-                            $safeOriginal = mb_substr($originalName, 0, 255);
+
+                        try {
+                            foreach ($preparedDocuments as $index => &$document) {
+                                $storageKey = bin2hex(random_bytes(24)) . '.' . $document['extension'];
+                                $target = $userDirectory . '/' . $storageKey;
+                                if (!move_uploaded_file($document['tmp_name'], $target)) {
+                                    throw new RuntimeException('A selected document could not be stored securely.');
+                                }
+                                @chmod($target, 0600);
+                                $document['storage_key'] = $storageKey;
+                                $document['target'] = $target;
+                                $document['sha256'] = hash_file('sha256', $target);
+                                $movedFiles[] = $target;
+                            }
+                            unset($document);
+
                             $conn->begin_transaction();
                             try {
                                 $versionNo = $current ? ((int) $current['version_no'] + 1) : 1;
@@ -165,22 +221,29 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                                       detected_mime, file_size_bytes, sha256)
                                      VALUES (?, ?, ?, ?, ?, ?, ?)"
                                 );
-                                $fileSize = (int) filesize($target);
-                                $docInsert->bind_param(
-                                    'issssis',
-                                    $newSubmissionId,
-                                    $documentType,
-                                    $safeOriginal,
-                                    $storageKey,
-                                    $mime,
-                                    $fileSize,
-                                    $sha256
-                                );
-                                $docInsert->execute();
+                                foreach ($preparedDocuments as $document) {
+                                    $documentType = $document['document_type'];
+                                    $safeOriginal = $document['original_filename'];
+                                    $storageKey = $document['storage_key'];
+                                    $mime = $document['mime'];
+                                    $fileSize = (int) $document['file_size_bytes'];
+                                    $sha256 = $document['sha256'];
+                                    $docInsert->bind_param(
+                                        'issssis',
+                                        $newSubmissionId,
+                                        $documentType,
+                                        $safeOriginal,
+                                        $storageKey,
+                                        $mime,
+                                        $fileSize,
+                                        $sha256
+                                    );
+                                    $docInsert->execute();
+                                }
                                 $docInsert->close();
                                 $conn->commit();
 
-                                $message = 'Your merchant verification application has been submitted for review.';
+                                $message = 'Your merchant verification application and supporting documents have been submitted for review.';
                                 $messageType = 'success';
                                 $stmt = $conn->prepare(
                                     "SELECT username, email FROM users WHERE id = ? LIMIT 1"
@@ -196,8 +259,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                                             (string) ($user['username'] ?? 'Customer'),
                                             'AvenPay merchant verification received',
                                             'Your KYC application is under review',
-                                            'We received your merchant verification application and supporting document. We will notify you when it is reviewed.',
-                                            ['Application reference' => (string) $newSubmissionId],
+                                            'We received your merchant verification application and supporting documents. We will notify you when it is reviewed.',
+                                            ['Application reference' => (string) $newSubmissionId, 'Documents received' => (string) count($preparedDocuments)],
                                             'default',
                                             'View verification status',
                                             'https://avenpay.co.ke/kyc/'
@@ -210,12 +273,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                                 exit;
                             } catch (Throwable $e) {
                                 $conn->rollback();
-                                if ($moved && is_file($target)) {
-                                    @unlink($target);
+                                foreach ($movedFiles as $storedFile) {
+                                    if (is_file($storedFile)) {
+                                        @unlink($storedFile);
+                                    }
                                 }
                                 error_log('AvenPay KYC submission failed for user ' . $userId . ': ' . get_class($e));
                                 $message = 'Your application could not be saved. Please try again later.';
                             }
+                        } catch (Throwable $e) {
+                            foreach ($movedFiles as $storedFile) {
+                                if (is_file($storedFile)) {
+                                    @unlink($storedFile);
+                                }
+                            }
+                            error_log('AvenPay KYC document storage failed for user ' . $userId . ': ' . get_class($e));
+                            $message = 'The documents could not be stored securely. Please try again later.';
                         }
                     }
                 }
@@ -296,19 +369,37 @@ if (isset($_GET['submitted']) && $_GET['submitted'] === '1') {
                 <label class="text-sm font-medium md:col-span-2">Business activity
                     <textarea name="business_activity" maxlength="500" required rows="3" class="mt-1 w-full rounded-lg border border-slate-300 p-3"></textarea>
                 </label>
-                <label class="text-sm font-medium">Document type
-                    <select name="document_type" required class="mt-1 w-full rounded-lg border border-slate-300 p-3">
-                        <option value="identity_document">Identity document</option>
-                        <option value="business_registration">Business registration certificate</option>
-                        <option value="business_profile">Business profile</option>
-                        <option value="kra_pin_certificate">KRA PIN certificate</option>
-                        <option value="proof_of_address">Proof of address</option>
-                        <option value="other">Other supporting document</option>
-                    </select>
-                </label>
-                <label class="text-sm font-medium">Supporting document (PDF/JPG/PNG, max 8 MB)
-                    <input type="file" name="kyc_document" accept=".pdf,.jpg,.jpeg,.png" required class="mt-1 block w-full rounded-lg border border-slate-300 p-2 text-sm">
-                </label>
+                <div class="md:col-span-2 rounded-xl border border-slate-200 p-4">
+                    <h2 class="text-sm font-semibold text-slate-900">Supporting documents</h2>
+                    <p class="mt-1 text-xs text-slate-500">Upload up to six documents. The first document is required. Each file must be PDF, JPG or PNG and no larger than 8 MB; combined upload limit is 30 MB.</p>
+                    <div class="mt-4 grid gap-3">
+                        <?php
+                        $documentLabels = [
+                            'identity_document' => 'Identity document',
+                            'business_registration' => 'Business registration certificate',
+                            'business_profile' => 'Business profile',
+                            'kra_pin_certificate' => 'KRA PIN certificate',
+                            'proof_of_address' => 'Proof of address',
+                            'other' => 'Other supporting document',
+                        ];
+                        for ($documentIndex = 0; $documentIndex < 6; $documentIndex++):
+                        ?>
+                            <div class="grid gap-2 md:grid-cols-2">
+                                <label class="text-sm font-medium">Document type <?= $documentIndex + 1 ?>
+                                    <select name="document_types[]" <?= $documentIndex === 0 ? 'required' : '' ?> class="mt-1 w-full rounded-lg border border-slate-300 p-3">
+                                        <option value="">Select document type</option>
+                                        <?php foreach ($documentLabels as $documentValue => $documentLabel): ?>
+                                            <option value="<?= htmlspecialchars($documentValue, ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($documentLabel, ENT_QUOTES, 'UTF-8') ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </label>
+                                <label class="text-sm font-medium">File <?= $documentIndex + 1 ?> (PDF/JPG/PNG, max 8 MB)
+                                    <input type="file" name="kyc_documents[]" accept=".pdf,.jpg,.jpeg,.png" <?= $documentIndex === 0 ? 'required' : '' ?> class="mt-1 block w-full rounded-lg border border-slate-300 p-2 text-sm">
+                                </label>
+                            </div>
+                        <?php endfor; ?>
+                    </div>
+                </div>
                 <div class="md:col-span-2">
                     <button class="rounded-xl bg-teal-600 px-5 py-3 text-sm font-bold text-white hover:bg-teal-700" type="submit">Submit for verification</button>
                 </div>
