@@ -99,15 +99,18 @@ function av_b2c_sched_decrypt_credential(string $storedValue, string $label): st
         throw new RuntimeException($label . ' is missing.');
     }
 
-    // SecureVault::decrypt() deliberately returns the original input when
-    // decoding/decryption fails. Validate its AES-CBC envelope first, then
-    // reject that fallback so ciphertext can never be sent as a credential.
-    $decoded = base64_decode($storedValue, true);
+    // SecureVault stores base64(16-byte IV || base64(raw AES-256-CBC ciphertext)).
+    // openssl_encrypt()/openssl_decrypt() use base64 strings when options=0.
+    $envelope = base64_decode($storedValue, true);
     $ivLength = openssl_cipher_iv_length('aes-256-cbc');
-    if ($decoded === false || $ivLength === false ||
-        strlen($decoded) <= $ivLength ||
-        (strlen($decoded) - $ivLength) % 16 !== 0) {
-        throw new RuntimeException($label . ' is not a valid encrypted vault value.');
+    if ($envelope === false || $ivLength !== 16 || strlen($envelope) <= $ivLength) {
+        throw new RuntimeException($label . ' has an invalid vault envelope.');
+    }
+
+    $ciphertextB64 = substr($envelope, $ivLength);
+    $ciphertext = base64_decode($ciphertextB64, true);
+    if ($ciphertext === false || $ciphertext === '' || (strlen($ciphertext) % 16) !== 0) {
+        throw new RuntimeException($label . ' has an invalid encrypted payload.');
     }
 
     $plain = SecureVault::decrypt($storedValue);
