@@ -112,7 +112,7 @@ function av_find_stk_topup_match($conn, $walletId, $senderPhone, $amount, $trans
     }
 
     $from = clone $transactionDate;
-    $from->modify('-24 hours');
+    $from->modify('-48 hours');
     $to = clone $transactionDate;
     $to->modify('+10 minutes');
     $lowerAmount = max(0, (float) $amount - 0.01);
