@@ -138,7 +138,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                     $registeredPhone = av_phone_normalize_kenya((string) ($phoneState['phone'] ?? ''));
                     if (empty($phoneState['verified']) || $registeredPhone === null
                         || !hash_equals($registeredPhone, $senderPhone)) {
-                        throw new RuntimeException('STK deposit sender does not match the customer's currently verified registered phone.');
+                        throw new RuntimeException("STK deposit sender does not match the customer's currently verified registered phone.");
                     }
                 } else {
                     $fundingStmt = $conn->prepare(
