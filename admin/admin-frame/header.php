@@ -261,6 +261,7 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('payout_review', 'fa-solid fa-triangle-exclamation', 'Stuck Payouts');
         renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
         renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
+        renderNavLink('wallet_id_requests.php', 'fa-solid fa-wallet', 'Wallet ID Requests');
         ?>
 
         <!-- NOTIFICATIONS -->
@@ -411,6 +412,7 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('payout_review', 'fa-solid fa-triangle-exclamation', 'Stuck Payouts');
         renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
         renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
+        renderNavLink('wallet_id_requests.php', 'fa-solid fa-wallet', 'Wallet ID Requests');
         ?>
 
         <!-- NOTIFICATIONS -->
