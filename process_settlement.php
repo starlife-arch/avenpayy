@@ -34,10 +34,8 @@ if ($merchant === '' || $shortcode === '' || mb_strlen($merchant) > 100) {
 }
 
 $normalizeName = static function (string $name): string {
-    $name = preg_replace('/\s+/u', ' ', trim($name)) ?? trim($name);
-    return function_exists('mb_strtolower')
-        ? mb_strtolower($name, 'UTF-8')
-        : strtolower($name);
+    // Match the canonical normalization used to seed existing screening records.
+    return strtoupper(preg_replace('/[^A-Za-z0-9]/', '', trim($name)) ?? '');
 };
 
 $normalizedName = $normalizeName($merchant);
