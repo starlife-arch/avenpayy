@@ -396,7 +396,12 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       $isStkPayment = ($stkTopupMatch !== null || strpos($typeForPolicy, 'stk') !== false);
                                       // A known receipt or matching STK request must never enter
                                       // the manual-PayBill account-suspension path.
-                                      $isManualPaybill = !$isStkPayment && !$receiptTopupMatch;
+                                      // If transaction time is missing or malformed, the
+                                      // C2B pull record cannot safely distinguish manual PayBill
+                                      // from an STK deposit. Do not credit or auto-suspend it.
+                                      $isManualPaybill = !$isStkPayment
+                                          && !$receiptTopupMatch
+                                          && !$stkCorrelationUncertain;
                                       $fundingPhoneApproved = false;
 
                                       // Determine whether the sender itself is approved even when
