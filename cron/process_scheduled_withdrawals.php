@@ -92,6 +92,33 @@ function av_b2c_sched_normalize_phone(string $value): string
     return preg_match('/^254[17][0-9]{8}$/', $phone) ? $phone : '';
 }
 
+function av_b2c_sched_decrypt_credential(string $storedValue, string $label): string
+{
+    $storedValue = trim($storedValue);
+    if ($storedValue === '') {
+        throw new RuntimeException($label . ' is missing.');
+    }
+
+    // SecureVault::decrypt() deliberately returns the original input when
+    // decoding/decryption fails. Validate its AES-CBC envelope first, then
+    // reject that fallback so ciphertext can never be sent as a credential.
+    $decoded = base64_decode($storedValue, true);
+    $ivLength = openssl_cipher_iv_length('aes-256-cbc');
+    if ($decoded === false || $ivLength === false ||
+        strlen($decoded) <= $ivLength ||
+        (strlen($decoded) - $ivLength) % 16 !== 0) {
+        throw new RuntimeException($label . ' is not a valid encrypted vault value.');
+    }
+
+    $plain = SecureVault::decrypt($storedValue);
+    if (!is_string($plain) || trim($plain) === '' ||
+        hash_equals($storedValue, trim($plain))) {
+        throw new RuntimeException($label . ' could not be decrypted; worker stopped safely.');
+    }
+
+    return trim($plain);
+}
+
 function av_b2c_sched_provider_token(string $key, string $secret): string
 {
     $ch = curl_init(av_daraja_oauth_url());
@@ -268,15 +295,19 @@ try {
     $cfgResult->free();
 
     $consumerKey = trim((string)$config['consumer_key']);
-    $consumerSecret = SecureVault::decrypt(trim((string)$config['consumer_secret']));
-    $initiatorPassword = SecureVault::decrypt(trim((string)$config['initiator_password']));
+    $consumerSecret = av_b2c_sched_decrypt_credential(
+        (string)$config['consumer_secret'],
+        'Daraja consumer secret'
+    );
+    $initiatorPassword = av_b2c_sched_decrypt_credential(
+        (string)$config['initiator_password'],
+        'Daraja initiator password'
+    );
     $shortcode = trim((string)$config['shortcode']);
     $initiator = trim((string)$config['initiator_name']);
 
-    if (!is_string($consumerSecret) || $consumerSecret === '' ||
-        !is_string($initiatorPassword) || $initiatorPassword === '' ||
-        $consumerKey === '' || $shortcode === '' || $initiator === '') {
-        throw new RuntimeException('Daraja B2C credentials are incomplete or could not be decrypted.');
+    if ($consumerKey === '' || $shortcode === '' || $initiator === '') {
+        throw new RuntimeException('Daraja B2C credentials are incomplete.');
     }
 
     $configuredCertificate = trim((string)av_env('DARAJA_B2C_CERT_PATH', ''));
