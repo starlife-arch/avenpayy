@@ -62,6 +62,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $reviewStatus = $decision === 'restore' ? 'restored' : 'confirmed_suspension';
 
         if ($decision === 'restore') {
+            $pendingCountStmt = $conn->prepare(
+                "SELECT COUNT(*) AS pending_count FROM paybill_account_suspensions
+                 WHERE user_id = ? AND review_status = 'pending_review'"
+            );
+            $pendingCountStmt->bind_param('i', $userId);
+            $pendingCountStmt->execute();
+            $pendingCount = (int) ($pendingCountStmt->get_result()->fetch_assoc()['pending_count'] ?? 0);
+            $pendingCountStmt->close();
+            if ($pendingCount > 1) {
+                throw new RuntimeException('Review every pending PayBill suspension event for this account before restoring access.');
+            }
+
             $restoreStmt = $conn->prepare(
                 "UPDATE users SET status = 'active' WHERE id = ? AND LOWER(status) = 'suspended' LIMIT 1"
             );
