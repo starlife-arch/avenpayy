@@ -533,20 +533,23 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               if (!$suspendStmt->execute()) {
                                                   throw new RuntimeException('Could not suspend account after unapproved PayBill funding.');
                                               }
+                                              // Restore is permitted only when this specific event
+                                              // actually changed an active account to suspended.
+                                              $suspensionApplied = ($suspendStmt->affected_rows === 1);
                                               $suspendStmt->close();
 
                                               $suspensionReason = 'Manual PayBill deposit received from a phone number that is not approved for this merchant account.';
                                               $auditStmt = $conn->prepare(
                                                   "INSERT IGNORE INTO paybill_account_suspensions
-                                                   (user_id, trans_id, sender_phone, wallet_id_received, reason)
-                                                   VALUES (?, ?, ?, ?, ?)"
+                                                   (user_id, trans_id, sender_phone, wallet_id_received, reason, suspension_applied)
+                                                   VALUES (?, ?, ?, ?, ?, ?)"
                                               );
-                                              $auditStmt->bind_param('issss', $userId, $transId, $msisdn, $billRef, $suspensionReason);
+                                              $auditStmt->bind_param('issssi', $userId, $transId, $msisdn, $billRef, $suspensionReason, $suspensionApplied);
                                               if (!$auditStmt->execute()) {
                                                   throw new RuntimeException('Could not record the PayBill account suspension audit event.');
                                               }
                                               $auditStmt->close();
-                                              $accountSuspendedForPaybill = true;
+                                              $accountSuspendedForPaybill = $suspensionApplied;
                                           }
                                           $conn->commit();
                                           if ($accountSuspendedForPaybill && isset($userRow['email'], $userRow['username']) && filter_var((string) $userRow['email'], FILTER_VALIDATE_EMAIL)) {
