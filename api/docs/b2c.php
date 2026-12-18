@@ -100,7 +100,7 @@ if (file_exists($header_path)) {
             <i class="iclass fa-solid fa-circle-info text-teal-600"></i> Integration Overview
         </h2>
         <p class="text-xs text-slate-600 leading-relaxed">
-            Integrate AvenPay Business-to-Customer (B2C) operations to manage live wallet balance checks, receiver name lookups from past successful transaction histories, insufficient balance validation, instant wallet top-ups via M-Pesa STK Push, automated disbursement payouts, internal Safaricom result callbacks, and status polling through AvenPay.
+            Integrate AvenPay Business-to-Customer (B2C) operations to manage live wallet balance checks, receiver name lookups from past successful transaction histories, insufficient balance validation, instant wallet top-ups via M-Pesa STK Push, scheduled disbursement payouts to any valid Kenyan M-Pesa number, internal Safaricom result callbacks, and status polling through AvenPay.
         </p>
     </div>
 
@@ -150,7 +150,7 @@ if (file_exists($header_path)) {
                         <td class="p-3.5 font-sans font-bold text-slate-900">Disbursement Payout</td>
                         <td class="p-3.5"><span class="bg-emerald-950 text-emerald-600 px-2 py-0.5 rounded-sm border border-emerald-800 font-bold">POST</span></td>
                         <td class="p-3.5 text-teal-700 domain-sensed-endpoint" data-path="/b2c/payout/withdraw">...</td>
-                        <td class="p-3.5 font-sans text-slate-500">Send instant B2C payouts (validates balance)</td>
+                        <td class="p-3.5 font-sans text-slate-500">Schedule payouts to any valid Kenyan M-Pesa number; reserve funds and process after two working days</td>
                     </tr>
                     <tr class="hover:bg-white/50">
                         <td class="p-3.5 font-sans font-bold text-slate-900">Check Payout Status</td>
@@ -432,6 +432,9 @@ if (file_exists($header_path)) {
             </h3>
             <span class="text-xs font-mono font-bold text-emerald-600 bg-emerald-950 border border-emerald-800 px-2 py-0.5 rounded-sm">POST</span>
         </div>
+        <p class="text-xs text-slate-500 leading-relaxed">
+            Submit <code>recipient_phone</code> to pay any valid Kenyan M-Pesa mobile number (07XXXXXXXX, 01XXXXXXXX, or 254XXXXXXXXX); it does not have to match the merchant's registered phone. If omitted for an older integration, AvenPay falls back to the registered number. Minimum payout is KES 500. AvenPay reserves the payout amount plus the configured fee immediately and schedules processing after two Kenyan working days, excluding weekends and recorded public holidays. A successful response means <strong>scheduled</strong>, not yet paid. Save the returned <code>request_id</code> and use it to poll status.
+        </p>
         <div class="space-y-3">
             <div class="space-y-1">
                 <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">Request Endpoint URL</label>
@@ -462,8 +465,13 @@ if (file_exists($header_path)) {
                     <div class="overflow-x-auto w-full">
                         <pre class="text-xs text-emerald-600 whitespace-pre">{
   "status": "success",
-  "conversation_id": "Ag_20261023_...",
-  "message": "Disbursement initialized successfully!"
+  "request_id": 12345,
+  "request_status": "scheduled",
+  "due_at": "2026-12-22 10:00:00",
+  "amount": 1000,
+  "fee": 14,
+  "total_reserved": 1014,
+  "message": "Your payout request has been scheduled."
 }</pre>
                     </div>
                 </div>
@@ -519,6 +527,9 @@ if (file_exists($header_path)) {
                     <div class="overflow-x-auto w-full">
                         <pre class="text-xs text-emerald-600 whitespace-pre">{
   "status": "success",
+  "request_id": 12345,
+  "request_status": "completed",
+  "due_at": "2026-12-22 10:00:00",
   "transaction_status": "COMPLETED",
   "result_code": 0,
   "result_desc": "The service request is processed successfully.",
@@ -628,19 +639,19 @@ function renderSnippets() {
     // 5. Payout Snippets
     const payUrl = currentDomain + "/b2c/payout/withdraw";
     const paySnippets = {
-        php: `\x3C?php\n$ch = curl_init("${payUrl}");\ncurl_setopt_array($ch, [\n    CURLOPT_POST            => true,\n    CURLOPT_POSTFIELDS       => json_encode(['command_id' => 'BusinessPayment|SalaryPayment|PromotionPayment', 'phone' => '0712345678', 'amount' => 1000]),\n    CURLOPT_RETURNTRANSFER => true,\n    CURLOPT_HTTPHEADER     => [\n        'X-Wallet-ID: WALLET_XYZ123',\n        'X-Security-Credential: your_api_key',\n        'Content-Type: application/json'\n    ],\n]);\n$response = curl_exec($ch);\ncurl_close($ch);\necho $response;\n?>`,
-        node: `const fetch = require('node-fetch');\nasync function disburse() {\n    const res = await fetch('${payUrl}', {\n        method: 'POST',\n        headers: { 'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key', 'Content-Type': 'application/json' },\n        body: JSON.stringify({ command_id: 'BusinessPayment|SalaryPayment|PromotionPayment', phone: '0712345678', amount: 1000})\n    });\n    console.log(await res.json());\n}\ndisburse();`,
-        py: `import requests\nres = requests.post('${payUrl}', json={'command_id': 'BusinessPayment|SalaryPayment|PromotionPayment', 'phone': '0712345678', 'amount': 1000}, headers={'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key'})\nprint(res.json())`,
-        curl: `curl -X POST "${payUrl}" \\\n  -H "X-Wallet-ID: WALLET_XYZ123" \\\n  -H "X-Security-Credential: your_api_key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"command_id": "BusinessPayment|SalaryPayment|PromotionPayment", "phone": "0712345678", "amount": 1000}'`
+        php: `\x3C?php\n$ch = curl_init("${payUrl}");\ncurl_setopt_array($ch, [\n    CURLOPT_POST            => true,\n    CURLOPT_POSTFIELDS       => json_encode(['command_id' => 'BusinessPayment', 'recipient_phone' => '0712345678', 'amount' => 1000]),\n    CURLOPT_RETURNTRANSFER => true,\n    CURLOPT_HTTPHEADER     => [\n        'X-Wallet-ID: WALLET_XYZ123',\n        'X-Security-Credential: your_api_key',\n        'Content-Type: application/json'\n    ],\n]);\n$response = curl_exec($ch);\ncurl_close($ch);\necho $response;\n?>`,
+        node: `const fetch = require('node-fetch');\nasync function disburse() {\n    const res = await fetch('${payUrl}', {\n        method: 'POST',\n        headers: { 'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key', 'Content-Type': 'application/json' },\n        body: JSON.stringify({ command_id: 'BusinessPayment', recipient_phone: '0712345678', amount: 1000})\n    });\n    console.log(await res.json());\n}\ndisburse();`,
+        py: `import requests\nres = requests.post('${payUrl}', json={'command_id': 'BusinessPayment', 'recipient_phone': '0712345678', 'amount': 1000}, headers={'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key'})\nprint(res.json())`,
+        curl: `curl -X POST "${payUrl}" \\\n  -H "X-Wallet-ID: WALLET_XYZ123" \\\n  -H "X-Security-Credential: your_api_key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"command_id": "BusinessPayment", "recipient_phone": "0712345678", "amount": 1000}'`
     };
 
     // 6. Payout Status Snippets
     const statusUrl = currentDomain + "/b2c/payout/status";
     const statusSnippets = {
-        php: `\x3C?php\n$ch = curl_init("${statusUrl}");\ncurl_setopt_array($ch, [\n    CURLOPT_POST            => true,\n    CURLOPT_POSTFIELDS       => json_encode(['conversation_id' => 'Ag_20261023_...']),\n    CURLOPT_RETURNTRANSFER => true,\n    CURLOPT_HTTPHEADER     => [\n        'X-Wallet-ID: WALLET_XYZ123',\n        'X-Security-Credential: your_api_key',\n        'Content-Type: application/json'\n    ],\n]);\n$response = curl_exec($ch);\ncurl_close($ch);\necho $response;\n?>`,
-        node: `const fetch = require('node-fetch');\nasync function checkStatus() {\n    const res = await fetch('${statusUrl}', {\n        method: 'POST',\n        headers: { 'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key', 'Content-Type': 'application/json' },\n        body: JSON.stringify({ conversation_id: 'Ag_20261023_...' })\n    });\n    console.log(await res.json());\n}\ncheckStatus();`,
-        py: `import requests\nres = requests.post('${statusUrl}', json={'conversation_id': 'Ag_20261023_...'}, headers={'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key'})\nprint(res.json())`,
-        curl: `curl -X POST "${statusUrl}" \\\n  -H "X-Wallet-ID: WALLET_XYZ123" \\\n  -H "X-Security-Credential: your_api_key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"conversation_id": "Ag_20261023_..."}'`
+        php: `\x3C?php\n$ch = curl_init("${statusUrl}");\ncurl_setopt_array($ch, [\n    CURLOPT_POST            => true,\n    CURLOPT_POSTFIELDS       => json_encode(['request_id' => 12345]),\n    CURLOPT_RETURNTRANSFER => true,\n    CURLOPT_HTTPHEADER     => [\n        'X-Wallet-ID: WALLET_XYZ123',\n        'X-Security-Credential: your_api_key',\n        'Content-Type: application/json'\n    ],\n]);\n$response = curl_exec($ch);\ncurl_close($ch);\necho $response;\n?>`,
+        node: `const fetch = require('node-fetch');\nasync function checkStatus() {\n    const res = await fetch('${statusUrl}', {\n        method: 'POST',\n        headers: { 'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key', 'Content-Type': 'application/json' },\n        body: JSON.stringify({ request_id: 12345 })\n    });\n    console.log(await res.json());\n}\ncheckStatus();`,
+        py: `import requests\nres = requests.post('${statusUrl}', json={'request_id': 12345}, headers={'X-Wallet-ID': 'WALLET_XYZ123', 'X-Security-Credential': 'your_api_key'})\nprint(res.json())`,
+        curl: `curl -X POST "${statusUrl}" \\\n  -H "X-Wallet-ID: WALLET_XYZ123" \\\n  -H "X-Security-Credential: your_api_key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"request_id": 12345}'`
     };
 
     document.getElementById('bal-code').textContent = balSnippets[codeStore.bal.lang];
