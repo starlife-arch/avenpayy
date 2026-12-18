@@ -73,12 +73,13 @@ if (isset($_GET['verify_shortcode'])) {
     exit;
 }
 
-// Normal page access checks below
-if (!isset($_SESSION['user_id'])) { header("Location: /login.php"); exit; }
-require_once __DIR__ . '/frame/header.php'; 
-require_once __DIR__ . '/database_config/db.php'; 
+// Normal page access checks below.
+// Use the same full customer MFA guard as the settlement save handler.
+require_once __DIR__ . '/user/auth.php';
+require_once __DIR__ . '/frame/header.php';
+require_once __DIR__ . '/database_config/db.php';
 
-$user_id = $_SESSION['user_id'];
+$user_id = (int) $current_user_id;
 if (empty($_SESSION['api_key_csrf'])) { $_SESSION['api_key_csrf'] = bin2hex(random_bytes(32)); }
 $apiKeyCsrf = (string) $_SESSION['api_key_csrf'];
 $countStmt = $conn->prepare("SELECT COUNT(*) as total FROM settlements WHERE user_id = ?");
