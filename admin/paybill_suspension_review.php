@@ -36,7 +36,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $conn->begin_transaction();
 
         $eventStmt = $conn->prepare(
-            "SELECT id, user_id, review_status FROM paybill_account_suspensions
+            "SELECT id, user_id, review_status, suspension_applied FROM paybill_account_suspensions
              WHERE id = ? LIMIT 1 FOR UPDATE"
         );
         $eventStmt->bind_param('i', $eventId);
@@ -62,6 +62,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $reviewStatus = $decision === 'restore' ? 'restored' : 'confirmed_suspension';
 
         if ($decision === 'restore') {
+            if ((int) ($event['suspension_applied'] ?? 0) !== 1) {
+                throw new RuntimeException('This PayBill event did not suspend an active account. It cannot be used to restore an account that was already suspended for another reason.');
+            }
+
             $pendingCountStmt = $conn->prepare(
                 "SELECT COUNT(*) AS pending_count FROM paybill_account_suspensions
                  WHERE user_id = ? AND review_status = 'pending_review'"
