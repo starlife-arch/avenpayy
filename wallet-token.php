@@ -1,26 +1,171 @@
 <?php
-// token.php
 session_start();
 require_once __DIR__ . '/database_config/db.php';
 require_once __DIR__ . '/lib/notifications.php';
 
-// Access Control: Ensure user is logged in
 if (!isset($_SESSION['user_id'])) {
     header('Location: /login.php');
-    exit();
+    exit;
 }
 
-// Load the current wallet ID for the authenticated account.
 $user_id = (int) $_SESSION['user_id'];
+if ($user_id < 1) {
+    http_response_code(401);
+    exit('Authentication required.');
+}
 if (empty($_SESSION['wallet_token_csrf'])) {
     $_SESSION['wallet_token_csrf'] = bin2hex(random_bytes(32));
 }
-$csrfToken = $_SESSION['wallet_token_csrf'];
+$csrfToken = (string) $_SESSION['wallet_token_csrf'];
 $message = '';
 $messageType = 'error';
 
-$userQuery = $conn->prepare("SELECT wallet_id, active_wallet_reservation_id, username, email FROM users WHERE id = ? LIMIT 1");
-$userQuery->bind_param("i", $user_id);
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    $postedToken = (string) ($_POST['csrf_token'] ?? '');
+    $requestedWalletId = strtoupper(trim((string) ($_POST['wallet_id'] ?? '')));
+
+    if ($postedToken === '' || !hash_equals($csrfToken, $postedToken)) {
+        $message = 'Security check failed. Refresh the page and try again.';
+    } elseif (!preg_match('/^[A-Z0-9]{6,50}$/D', $requestedWalletId)) {
+        $message = 'Choose a wallet ID using 6 to 50 letters or numbers only.';
+    } else {
+        $transactionStarted = false;
+        try {
+            $conn->begin_transaction();
+            $transactionStarted = true;
+
+            $userLock = $conn->prepare(
+                "SELECT active_wallet_reservation_id FROM users WHERE id = ? FOR UPDATE"
+            );
+            $userLock->bind_param('i', $user_id);
+            $userLock->execute();
+            $lockedUser = $userLock->get_result()->fetch_assoc();
+            $userLock->close();
+
+            if (!$lockedUser) {
+                throw new RuntimeException('Account not found.');
+            }
+            if ((int) ($lockedUser['active_wallet_reservation_id'] ?? 0) > 0) {
+                throw new RuntimeException('Your account already has an active wallet ID.');
+            }
+
+            $kycStmt = $conn->prepare(
+                "SELECT id, status FROM merchant_kyc_submissions
+                 WHERE user_id = ? ORDER BY version_no DESC LIMIT 1 FOR UPDATE"
+            );
+            $kycStmt->bind_param('i', $user_id);
+            $kycStmt->execute();
+            $kyc = $kycStmt->get_result()->fetch_assoc();
+            $kycStmt->close();
+
+            if (!$kyc || $kyc['status'] !== 'approved') {
+                throw new RuntimeException('Your latest merchant KYC application must be approved first.');
+            }
+
+            $screenStmt = $conn->prepare(
+                "SELECT ms.id, ms.merchant_name_snapshot
+                 FROM settlements s
+                 INNER JOIN merchant_name_screenings ms
+                    ON ms.settlement_id = s.id
+                   AND ms.revision_no = (
+                       SELECT MAX(ms2.revision_no)
+                       FROM merchant_name_screenings ms2
+                       WHERE ms2.settlement_id = s.id
+                   )
+                 WHERE s.user_id = ? AND ms.status = 'approved'
+                 ORDER BY ms.reviewed_at DESC, ms.id DESC
+                 LIMIT 1"
+            );
+            $screenStmt->bind_param('i', $user_id);
+            $screenStmt->execute();
+            $screening = $screenStmt->get_result()->fetch_assoc();
+            $screenStmt->close();
+
+            if (!$screening) {
+                throw new RuntimeException('At least one current settlement merchant name must pass screening first.');
+            }
+
+            $pendingStmt = $conn->prepare(
+                "SELECT id FROM wallet_id_reservations
+                 WHERE user_id = ? AND status = 'pending_review'
+                 LIMIT 1 FOR UPDATE"
+            );
+            $pendingStmt->bind_param('i', $user_id);
+            $pendingStmt->execute();
+            $pending = $pendingStmt->get_result()->fetch_assoc();
+            $pendingStmt->close();
+
+            if ($pending) {
+                throw new RuntimeException('You already have a wallet ID request awaiting review.');
+            }
+
+            $flags = json_encode([
+                'source' => 'customer_wallet_token_page',
+                'kyc_submission_id' => (int) $kyc['id'],
+                'merchant_screening_id' => (int) $screening['id']
+            ], JSON_UNESCAPED_SLASHES);
+
+            $insert = $conn->prepare(
+                "INSERT INTO wallet_id_reservations
+                    (user_id, wallet_id, normalized_wallet_id, reservation_type, status, flags_json)
+                 VALUES (?, ?, ?, 'customer_request', 'pending_review', ?)"
+            );
+            $insert->bind_param('isss', $user_id, $requestedWalletId, $requestedWalletId, $flags);
+            if (!$insert->execute()) {
+                throw new RuntimeException('The wallet ID request could not be saved.');
+            }
+            $reservationId = (int) $insert->insert_id;
+            $insert->close();
+            $conn->commit();
+            $transactionStarted = false;
+
+            $message = 'Your wallet ID request has been submitted for administrator review.';
+            $messageType = 'success';
+
+            $userStmt = $conn->prepare("SELECT email, username FROM users WHERE id = ? LIMIT 1");
+            $userStmt->bind_param('i', $user_id);
+            $userStmt->execute();
+            $user = $userStmt->get_result()->fetch_assoc() ?: [];
+            $userStmt->close();
+            if (!empty($user['email'])) {
+                try {
+                    av_notify_lifecycle(
+                        (string) $user['email'],
+                        (string) ($user['username'] ?? 'Customer'),
+                        'AvenPay wallet ID request received',
+                        'Your wallet ID request is under review',
+                        'We received your requested wallet ID. It will not become active until an administrator approves it.',
+                        ['Requested wallet ID' => $requestedWalletId, 'Request reference' => (string) $reservationId],
+                        'default',
+                        'View wallet ID status',
+                        'https://avenpay.co.ke/wallet-token.php',
+                        'wallet-id-request:' . $reservationId
+                    );
+                } catch (Throwable $notifyError) {
+                    error_log('AvenPay wallet reservation notification failed for request ' . $reservationId);
+                }
+            }
+        } catch (Throwable $e) {
+            if ($transactionStarted) {
+                $conn->rollback();
+            }
+            if ($e instanceof mysqli_sql_exception && (int) $e->getCode() === 1062) {
+                $message = 'That wallet ID is already reserved. Choose another ID.';
+            } elseif ($e instanceof RuntimeException) {
+                $message = $e->getMessage();
+            } else {
+                $message = 'The wallet ID request could not be saved. Please try again.';
+                error_log('AvenPay wallet ID request failed for user ' . $user_id . ': ' . get_class($e));
+            }
+        }
+    }
+}
+
+$userQuery = $conn->prepare(
+    "SELECT wallet_id, active_wallet_reservation_id, username, email
+     FROM users WHERE id = ? LIMIT 1"
+);
+$userQuery->bind_param('i', $user_id);
 $userQuery->execute();
 $userData = $userQuery->get_result()->fetch_assoc();
 $userQuery->close();
@@ -34,8 +179,6 @@ $legacyWalletId = trim((string) ($userData['wallet_id'] ?? ''));
 $activeWalletId = '';
 $activeReservationId = (int) ($userData['active_wallet_reservation_id'] ?? 0);
 
-// A wallet ID is displayed as active only when it is backed by an explicitly
-// approved reservation belonging to this user. Legacy IDs remain historical.
 if ($activeReservationId > 0) {
     $reservationStmt = $conn->prepare(
         "SELECT wallet_id FROM wallet_id_reservations
@@ -50,24 +193,59 @@ if ($activeReservationId > 0) {
     if (
         $reservation
         && $legacyWalletId !== ''
-        && hash_equals(
-            strtoupper(trim((string) $reservation['wallet_id'])),
-            strtoupper($legacyWalletId)
-        )
+        && hash_equals(strtoupper(trim((string) $reservation['wallet_id'])), strtoupper($legacyWalletId))
     ) {
         $activeWalletId = $legacyWalletId;
     }
 }
-
 $currentWalletId = $activeWalletId;
 
-// Direct wallet-ID creation is intentionally disabled. Wallet IDs are now
-// issued only through the approved KYC, screening and reservation workflow.
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    http_response_code(403);
-    $message = 'Wallet IDs are issued after merchant KYC approval and screening. Submit your merchant application to continue.';
-    $messageType = 'error';
-}
+$latestKyc = null;
+$kycStmt = $conn->prepare(
+    "SELECT id, status FROM merchant_kyc_submissions
+     WHERE user_id = ? ORDER BY version_no DESC LIMIT 1"
+);
+$kycStmt->bind_param('i', $user_id);
+$kycStmt->execute();
+$latestKyc = $kycStmt->get_result()->fetch_assoc() ?: null;
+$kycStmt->close();
+$kycApproved = $latestKyc && $latestKyc['status'] === 'approved';
+
+$approvedScreening = null;
+$screenStmt = $conn->prepare(
+    "SELECT ms.id, ms.merchant_name_snapshot
+     FROM settlements s
+     INNER JOIN merchant_name_screenings ms
+        ON ms.settlement_id = s.id
+       AND ms.revision_no = (
+           SELECT MAX(ms2.revision_no)
+           FROM merchant_name_screenings ms2
+           WHERE ms2.settlement_id = s.id
+       )
+     WHERE s.user_id = ? AND ms.status = 'approved'
+     ORDER BY ms.reviewed_at DESC, ms.id DESC
+     LIMIT 1"
+);
+$screenStmt->bind_param('i', $user_id);
+$screenStmt->execute();
+$approvedScreening = $screenStmt->get_result()->fetch_assoc() ?: null;
+$screenStmt->close();
+
+$pendingReservation = null;
+$pendingStmt = $conn->prepare(
+    "SELECT id, wallet_id, created_at FROM wallet_id_reservations
+     WHERE user_id = ? AND status = 'pending_review'
+     ORDER BY created_at DESC LIMIT 1"
+);
+$pendingStmt->bind_param('i', $user_id);
+$pendingStmt->execute();
+$pendingReservation = $pendingStmt->get_result()->fetch_assoc() ?: null;
+$pendingStmt->close();
+
+$canRequestWalletId = $currentWalletId === ''
+    && $kycApproved
+    && $approvedScreening !== null
+    && $pendingReservation === null;
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -139,16 +317,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <p class="text-[11px] text-slate-500 italic">This wallet ID is permanently assigned to your account and cannot be changed or regenerated.</p>
                 </div>
             <?php else: ?>
-                <div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900">
-                    <p class="text-sm font-bold">Merchant verification required</p>
-                    <p class="mt-2 text-xs leading-relaxed">
-                        Wallet IDs are no longer generated directly from this page. Existing IDs are retained as historical records,
-                        but are not active until a merchant application is approved, screening is cleared, and a wallet reservation is activated.
-                    </p>
-                    <a href="/kyc/" class="mt-4 inline-flex items-center justify-center rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700">
-                        Start merchant verification
-                    </a>
-                </div>
+                <?php if ($pendingReservation): ?>
+                    <div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900">
+                        <p class="text-sm font-bold">Wallet ID request awaiting review</p>
+                        <p class="mt-2 text-xs">Requested ID: <strong><?= htmlspecialchars((string) $pendingReservation['wallet_id'], ENT_QUOTES, 'UTF-8') ?></strong></p>
+                        <p class="mt-1 text-xs">Request #<?= (int) $pendingReservation['id'] ?> · <?= htmlspecialchars((string) $pendingReservation['created_at'], ENT_QUOTES, 'UTF-8') ?></p>
+                        <p class="mt-2 text-xs">The requested ID is not active and cannot receive PayBill funds until it is approved.</p>
+                    </div>
+                <?php elseif ($canRequestWalletId): ?>
+                    <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900">
+                        <p class="text-sm font-bold">KYC and merchant-name screening approved</p>
+                        <p class="mt-2 text-xs">Choose a unique wallet ID. It will remain inactive until administrator approval.</p>
+                    </div>
+                    <form method="post" class="mt-4 space-y-3">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                        <label class="block text-xs font-semibold text-slate-600">
+                            Requested wallet ID
+                            <input type="text" name="wallet_id" minlength="6" maxlength="50" pattern="[A-Za-z0-9]{6,50}" autocomplete="off" required
+                                   class="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-3 font-mono text-sm uppercase tracking-wider text-slate-900"
+                                   placeholder="e.g. AVENPAY2026">
+                        </label>
+                        <p class="text-[11px] text-slate-500">Use 6–50 letters or numbers. The ID must be globally unique.</p>
+                        <button type="submit" class="w-full rounded-xl bg-teal-600 px-4 py-3 text-xs font-bold text-white hover:bg-teal-700">Submit wallet ID request</button>
+                    </form>
+                <?php else: ?>
+                    <div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900">
+                        <p class="text-sm font-bold">Merchant verification required</p>
+                        <ul class="mt-2 list-disc space-y-1 pl-5 text-xs">
+                            <li><?= $kycApproved ? 'Merchant KYC approved' : 'Merchant KYC approval is required' ?></li>
+                            <li><?= $approvedScreening ? 'A current settlement merchant name is approved' : 'A current settlement merchant name must pass screening' ?></li>
+                        </ul>
+                        <a href="/kyc/" class="mt-4 inline-flex items-center justify-center rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700">
+                            View merchant verification
+                        </a>
+                    </div>
+                <?php endif; ?>
             <?php endif; ?>
 
 
