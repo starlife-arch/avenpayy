@@ -299,6 +299,8 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                       $userId = $userRow ? (int) $userRow['id'] : null;
                                       $senderPhone = av_phone_normalize_kenya((string) $msisdn);
                                       $walletCreditAllowed = false;
+                                      $isManualPaybill = false;
+                                      $fundingPhoneApproved = false;
                                       $reconciliationStatus = 'unmatched';
                                       $reconciliationReason = 'No active approved wallet-ID reservation matches this PayBill reference.';
 
@@ -332,6 +334,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                                   $reconciliationReason = 'STK sender does not match the merchant verified registered phone.';
                                               }
                                           } else {
+                                              $isManualPaybill = true;
                                               // Manual PayBill deposits require an independently
                                               // approved funding phone for this merchant account.
                                               $fundingPhoneStmt = $conn->prepare(
@@ -345,6 +348,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               $fundingPhoneStmt->close();
 
                                               if ($approvedFundingPhone) {
+                                                  $fundingPhoneApproved = true;
                                                   $walletCreditAllowed = true;
                                                   $reconciliationStatus = 'approved';
                                                   $reconciliationReason = 'Manual PayBill sender matches an approved funding phone.';
@@ -398,8 +402,36 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                           $conn->commit();
                                           $walletCreditedStatus = "<span style='color: blue;'>Already reconciled; no repeat credit</span>";
                                       } elseif (!$walletCreditAllowed) {
+                                          // An identified merchant making a manual PayBill deposit
+                                          // from a sender not on its approved funding-phone list
+                                          // triggers account-wide suspension. STK mismatches do not
+                                          // trigger this PayBill-specific rule.
+                                          if ($isManualPaybill && $walletReservationActive && !$fundingPhoneApproved && $userId !== null) {
+                                              $suspendStmt = $conn->prepare(
+                                                  "UPDATE users SET status = 'suspended'
+                                                   WHERE id = ? AND LOWER(status) = 'active'
+                                                   LIMIT 1"
+                                              );
+                                              $suspendStmt->bind_param('i', $userId);
+                                              if (!$suspendStmt->execute()) {
+                                                  throw new RuntimeException('Could not suspend account after unapproved PayBill funding.');
+                                              }
+                                              $suspendStmt->close();
+
+                                              $suspensionReason = 'Manual PayBill deposit received from a phone number that is not approved for this merchant account.';
+                                              $auditStmt = $conn->prepare(
+                                                  "INSERT IGNORE INTO paybill_account_suspensions
+                                                   (user_id, trans_id, sender_phone, wallet_id_received, reason)
+                                                   VALUES (?, ?, ?, ?, ?)"
+                                              );
+                                              $auditStmt->bind_param('issss', $userId, $transId, $msisdn, $billRef, $suspensionReason);
+                                              if (!$auditStmt->execute()) {
+                                                  throw new RuntimeException('Could not record the PayBill account suspension audit event.');
+                                              }
+                                              $auditStmt->close();
+                                          }
                                           $conn->commit();
-                                          $walletCreditedStatus = "<span style='color: orange;'>Not credited: awaiting eligibility/review</span>";
+                                          $walletCreditedStatus = "<span style='color: orange;'>Not credited; account suspended for funding review</span>";
                                       } else {
                                           $stmtCheck = $conn->prepare(
                                               "SELECT id, status, result_code
