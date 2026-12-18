@@ -300,7 +300,9 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                     foreach ($batch as $tx) {
                         $totalSynced++;
                         $transId    = $tx['transactionId'] ?? $tx['TransID'] ?? 'N/A';
-                        $transType  = $tx['transactiontype'] ?? 'c2b-paybill';
+                        $transType  = isset($tx['transactiontype']) && is_scalar($tx['transactiontype'])
+                            ? trim((string) $tx['transactiontype'])
+                            : '';
                         $transTime  = $tx['trxDate'] ?? $tx['TransTime'] ?? '';
                         $grossAmount = floatval($tx['amount'] ?? $tx['TransAmount'] ?? 0);
                         $billRef    = trim($tx['billreference'] ?? $tx['BillRefNumber'] ?? '');
@@ -392,7 +394,9 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                           );
                                       }
 
-                                      $stkCorrelationUncertain = is_array($stkTopupMatch) && !empty($stkTopupMatch['ambiguous']);
+                                      $transactionTypeMissing = ($typeForPolicy === '');
+                                      $stkCorrelationUncertain = $transactionTypeMissing
+                                          || (is_array($stkTopupMatch) && !empty($stkTopupMatch['ambiguous']));
                                       $isStkPayment = ($stkTopupMatch !== null || strpos($typeForPolicy, 'stk') !== false);
                                       // A known receipt or matching STK request must never enter
                                       // the manual-PayBill account-suspension path.
