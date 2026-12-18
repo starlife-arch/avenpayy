@@ -102,7 +102,7 @@ $requestId = ($requestId !== false && $requestId > 0) ? (int)$requestId : 0;
 
 if (empty($conversationId) && empty($originatorId) && empty($transactionId) && $requestId < 1) {
     http_response_code(400);
-    echo json_encode(['status' => 'error', 'message' => 'Please provide conversation_id, originator_conversation_id, or transaction_id']);
+    echo json_encode(['status' => 'error', 'message' => 'Please provide request_id, conversation_id, originator_conversation_id, or transaction_id']);
     exit();
 }
 
