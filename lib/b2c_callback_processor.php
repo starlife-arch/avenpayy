@@ -489,7 +489,7 @@ if (!function_exists('av_b2c_process_callback')) {
                             $title,
                             $intro,
                             $details,
-                            'b2c_withdrawal',
+                            'default',
                             'View wallet',
                             'https://avenpay.co.ke/b2c/',
                             'withdrawal:' . $notify['tx_id'] . ':' . $notify['outcome']
