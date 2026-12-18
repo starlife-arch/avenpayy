@@ -262,6 +262,8 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
         renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
         renderNavLink('wallet_id_requests.php', 'fa-solid fa-wallet', 'Wallet ID Requests');
+        renderNavLink('funding_phone_review.php', 'fa-solid fa-mobile-screen-button', 'Funding Phone Reviews');
+        renderNavLink('paybill_reconciliation.php', 'fa-solid fa-money-bill-transfer', 'PayBill Reconciliation');
         ?>
 
         <!-- NOTIFICATIONS -->
@@ -413,6 +415,8 @@ function renderNavLink($href, $icon, $label, $showIcon = true)
         renderNavLink('merchant_kyc.php', 'fa-solid fa-id-card', 'Merchant KYC');
         renderNavLink('merchant_name_screening.php', 'fa-solid fa-magnifying-glass', 'Name Screening');
         renderNavLink('wallet_id_requests.php', 'fa-solid fa-wallet', 'Wallet ID Requests');
+        renderNavLink('funding_phone_review.php', 'fa-solid fa-mobile-screen-button', 'Funding Phone Reviews');
+        renderNavLink('paybill_reconciliation.php', 'fa-solid fa-money-bill-transfer', 'PayBill Reconciliation');
         ?>
 
         <!-- NOTIFICATIONS -->
