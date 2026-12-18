@@ -314,6 +314,7 @@ while ($configRow = $gatewaysResult->fetch_assoc()) {
                                               strpos($typeForPolicy, 'customerpaybillonline') !== false
                                               || strpos($typeForPolicy, 'stk') !== false
                                           );
+                                          $isManualPaybill = !$isStkPayment;
 
                                           if ($senderPhone === null) {
                                               $reconciliationStatus = 'ineligible';
