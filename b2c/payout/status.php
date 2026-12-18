@@ -97,8 +97,10 @@ $userId = $authRes['id'];
 $conversationId = trim($inputData['conversation_id'] ?? '');
 $originatorId = trim($inputData['originator_conversation_id'] ?? '');
 $transactionId = trim($inputData['transaction_id'] ?? '');
+$requestId = filter_var($inputData['request_id'] ?? 0, FILTER_VALIDATE_INT);
+$requestId = ($requestId !== false && $requestId > 0) ? (int)$requestId : 0;
 
-if (empty($conversationId) && empty($originatorId) && empty($transactionId)) {
+if (empty($conversationId) && empty($originatorId) && empty($transactionId) && $requestId < 1) {
     http_response_code(400);
     echo json_encode(['status' => 'error', 'message' => 'Please provide conversation_id, originator_conversation_id, or transaction_id']);
     exit();
@@ -106,9 +108,11 @@ if (empty($conversationId) && empty($originatorId) && empty($transactionId)) {
 
 // 7. Query Transaction Status from Database
 $query = "
-    SELECT id, receiver_phone AS phone_number, transaction_amount, result_code, result_desc, transaction_id, conversation_id, receiver_name, created_at, completed_at
-    FROM mpesa_b2c_transactions
-    WHERE user_id = ? AND (conversation_id = ? OR originator_conversation_id = ? OR transaction_id = ?)
+    SELECT t.id, t.receiver_phone AS phone_number, t.transaction_amount, t.result_code, t.result_desc, t.transaction_id, t.conversation_id, t.receiver_name, t.created_at, t.completed_at,
+           wr.id AS request_id, wr.status AS request_status, wr.due_at
+    FROM mpesa_b2c_transactions t
+    LEFT JOIN withdrawal_requests wr ON wr.b2c_transaction_id = t.id AND wr.user_id = t.user_id
+    WHERE t.user_id = ? AND (t.conversation_id = ? OR t.originator_conversation_id = ? OR t.transaction_id = ? OR wr.id = ?)
     LIMIT 1
 ";
 
@@ -119,7 +123,7 @@ if (!$stmt) {
     exit();
 }
 
-$stmt->bind_param("isss", $userId, $conversationId, $originatorId, $transactionId);
+$stmt->bind_param("isssi", $userId, $conversationId, $originatorId, $transactionId, $requestId);
 $stmt->execute();
 $tx = $stmt->get_result()->fetch_assoc();
 $stmt->close();
@@ -132,16 +136,31 @@ if (!$tx) {
 
 // 8. Format Response Output
 $resultCode = $tx['result_code'];
-$statusText = 'PROCESSING';
+$queueStatus = strtolower(trim((string)($tx['request_status'] ?? '')));
+$statusMap = [
+    'scheduled' => 'SCHEDULED',
+    'processing' => 'PROCESSING',
+    'submitted' => 'SUBMITTED',
+    'completed' => 'COMPLETED',
+    'failed' => 'FAILED',
+    'review' => 'REVIEW_REQUIRED',
+    'cancelled' => 'CANCELLED'
+];
+$statusText = $statusMap[$queueStatus] ?? 'PROCESSING';
 
-if ($resultCode !== null && (string)$resultCode === '0') {
-    $statusText = 'COMPLETED';
-} elseif ($resultCode !== null && (string)$resultCode !== '1000') {
-    $statusText = 'FAILED';
+if ($queueStatus === '') {
+    if ($resultCode !== null && (string)$resultCode === '0') {
+        $statusText = 'COMPLETED';
+    } elseif ($resultCode !== null && (string)$resultCode !== '1000') {
+        $statusText = 'FAILED';
+    }
 }
 
 echo json_encode([
     'status' => 'success',
+    'request_id' => isset($tx['request_id']) ? (int)$tx['request_id'] : null,
+    'request_status' => $tx['request_status'] ?? null,
+    'due_at' => $tx['due_at'] ?? null,
     'transaction_status' => $statusText,
     'result_code' => $resultCode,
     'result_desc' => $tx['result_desc'] ?? 'Transaction is currently processing or awaiting callback.',
