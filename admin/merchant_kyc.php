@@ -44,6 +44,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 throw new RuntimeException('This application is no longer available for review.');
             }
 
+            if ($action === 'approved') {
+                $documentStmt = $conn->prepare(
+                    "SELECT COUNT(*) AS document_count
+                     FROM merchant_kyc_documents
+                     WHERE submission_id = ?"
+                );
+                $documentStmt->bind_param('i', $submissionId);
+                $documentStmt->execute();
+                $documentCount = (int) ($documentStmt->get_result()->fetch_assoc()['document_count'] ?? 0);
+                $documentStmt->close();
+
+                if ($documentCount < 1) {
+                    throw new RuntimeException('This KYC application has no supporting documents. Request the required documents before approving it.');
+                }
+            }
+
             $newStatus = $action === 'additional_information_requested'
                 ? 'resubmission_required'
                 : $action;
