@@ -46,6 +46,64 @@ function av_recon_fee(mysqli $conn, float $amount): float {
     );
 }
 
+
+/**
+ * Return true when this pulled receipt could be an AvenPay STK request.
+ * Matching is intentionally conservative: a possible match blocks manual credit.
+ */
+function av_recon_has_stk_candidate(
+    mysqli $conn,
+    string $walletRef,
+    string $senderPhone,
+    float $amount,
+    string $transactionTime
+): bool {
+    $digits = preg_replace('/[^0-9]/', '', $transactionTime);
+    try {
+        $timezone = new DateTimeZone('Africa/Nairobi');
+        if (strlen($digits) === 14) {
+            $transactionDate = DateTimeImmutable::createFromFormat('!YmdHis', $digits, $timezone);
+            if (!$transactionDate) {
+                throw new RuntimeException('Invalid M-Pesa transaction timestamp.');
+            }
+        } else {
+            $transactionDate = new DateTimeImmutable($transactionTime, $timezone);
+        }
+    } catch (Throwable $e) {
+        throw new RuntimeException('Could not safely compare the PayBill transaction time against pending STK requests.');
+    }
+
+    $from = $transactionDate->modify('-48 hours')->format('Y-m-d H:i:s');
+    $to = $transactionDate->modify('+10 minutes')->format('Y-m-d H:i:s');
+    $minAmount = max(0, $amount - 0.01);
+    $maxAmount = $amount + 0.01;
+
+    $stmt = $conn->prepare(
+        "SELECT id, phone_number
+         FROM b2c_topup_transactions
+         WHERE wallet_id = ?
+           AND amount BETWEEN ? AND ?
+           AND created_at BETWEEN ? AND ?
+           AND LOWER(status) IN ('pending', 'completed', 'success')
+         ORDER BY created_at DESC
+         LIMIT 100
+         FOR UPDATE"
+    );
+    $stmt->bind_param('sddss', $walletRef, $minAmount, $maxAmount, $from, $to);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $candidateFound = false;
+    while ($row = $result->fetch_assoc()) {
+        $candidatePhone = av_phone_normalize_kenya((string) ($row['phone_number'] ?? ''));
+        if ($candidatePhone !== null && hash_equals($senderPhone, $candidatePhone)) {
+            $candidateFound = true;
+            break;
+        }
+    }
+    $stmt->close();
+    return $candidateFound;
+}
+
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     $reconciliationId = filter_var($_POST['reconciliation_id'] ?? null, FILTER_VALIDATE_INT);
     $decision = (string) ($_POST['decision'] ?? '');
@@ -153,6 +211,20 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                     if (!$fundingPhone) {
                         throw new RuntimeException('Manual PayBill sender is not currently approved for this customer.');
                     }
+                }
+
+                // The exact receipt check below catches callbacks that have already
+                // recorded this M-Pesa receipt. Also hold any plausible pending/completed
+                // STK request matching this wallet, sender, amount and transaction time:
+                // manual approval must not race a delayed STK callback.
+                if (av_recon_has_stk_candidate(
+                    $conn,
+                    $walletRef,
+                    $senderPhone,
+                    $amount,
+                    (string) $item['trans_time']
+                )) {
+                    throw new RuntimeException('This deposit may match an AvenPay STK request. Manual credit is blocked until the STK callback/receipt is reconciled.');
                 }
 
                 $existingTopupStmt = $conn->prepare(
