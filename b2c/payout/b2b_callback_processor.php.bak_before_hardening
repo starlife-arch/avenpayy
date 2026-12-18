@@ -1,0 +1,282 @@
+<?php
+// AvenPay B2B callback inbox processor.
+// All settlement/refund changes and inbox status updates are transactional.
+
+require_once __DIR__ . '/../../lib/ledger.php';
+require_once __DIR__ . '/../../lib/logger.php';
+
+function av_b2b_process_callback(mysqli $conn, int $inboxId): string
+{
+    $conn->begin_transaction();
+
+    try {
+        $inboxStmt = $conn->prepare(
+            "SELECT * FROM mpesa_b2b_callback_inbox WHERE id = ? FOR UPDATE"
+        );
+        if (!$inboxStmt) {
+            throw new RuntimeException('Could not prepare callback inbox lookup.');
+        }
+
+        $inboxStmt->bind_param('i', $inboxId);
+        $inboxStmt->execute();
+        $inbox = $inboxStmt->get_result()->fetch_assoc();
+        $inboxStmt->close();
+
+        if (!$inbox) {
+            throw new RuntimeException('Callback inbox record not found.');
+        }
+
+        if ($inbox['processing_status'] !== 'pending') {
+            $conn->commit();
+            return (string)$inbox['processing_status'];
+        }
+
+        $conv = (string)($inbox['conversation_id'] ?? '');
+        $orig = (string)($inbox['originator_conversation_id'] ?? '');
+
+        if ($conv !== '' && $orig !== '') {
+            $txStmt = $conn->prepare(
+                "SELECT id, user_id, transaction_amount, fee_amount, result_code,
+                        result_desc, mpesa_receipt
+                 FROM mpesa_b2b_transactions
+                 WHERE conversation_id = ? OR originator_conversation_id = ?
+                 LIMIT 1 FOR UPDATE"
+            );
+            $txStmt->bind_param('ss', $conv, $orig);
+        } elseif ($conv !== '') {
+            $txStmt = $conn->prepare(
+                "SELECT id, user_id, transaction_amount, fee_amount, result_code,
+                        result_desc, mpesa_receipt
+                 FROM mpesa_b2b_transactions
+                 WHERE conversation_id = ?
+                 LIMIT 1 FOR UPDATE"
+            );
+            $txStmt->bind_param('s', $conv);
+        } elseif ($orig !== '') {
+            $txStmt = $conn->prepare(
+                "SELECT id, user_id, transaction_amount, fee_amount, result_code,
+                        result_desc, mpesa_receipt
+                 FROM mpesa_b2b_transactions
+                 WHERE originator_conversation_id = ?
+                 LIMIT 1 FOR UPDATE"
+            );
+            $txStmt->bind_param('s', $orig);
+        } else {
+            throw new RuntimeException('Callback has no conversation identifier.');
+        }
+
+        if (!$txStmt) {
+            throw new RuntimeException('Could not prepare B2B transaction lookup.');
+        }
+
+        $txStmt->execute();
+        $tx = $txStmt->get_result()->fetch_assoc();
+        $txStmt->close();
+
+        // Keep unmatched callbacks in the inbox. b2b_pay.php will retry
+        // processing after it saves the provider conversation identifiers.
+        if (!$tx) {
+            $pending = $conn->prepare(
+                "UPDATE mpesa_b2b_callback_inbox
+                 SET attempts = attempts + 1,
+                     last_error = 'Awaiting matching B2B transaction identifiers'
+                 WHERE id = ?"
+            );
+            $pending->bind_param('i', $inboxId);
+            $pending->execute();
+            $pending->close();
+
+            $conn->commit();
+            return 'pending';
+        }
+
+        $txId = (int)$tx['id'];
+        $resultCode = (int)$inbox['result_code'];
+        $txCode = (int)$tx['result_code'];
+        $desc = (string)($inbox['raw_payload'] ? '' : '');
+        $payload = json_decode((string)$inbox['raw_payload'], true);
+        $result = is_array($payload) ? ($payload['Result'] ?? []) : [];
+        $desc = is_array($result) ? (string)($result['ResultDesc'] ?? '') : '';
+        $receipt = is_array($result) ? (string)($result['TransactionID'] ?? '') : '';
+
+        $link = $conn->prepare(
+            "UPDATE mpesa_b2b_callback_inbox
+             SET transaction_id = ?, attempts = attempts + 1
+             WHERE id = ?"
+        );
+        $link->bind_param('ii', $txId, $inboxId);
+        $link->execute();
+        $link->close();
+
+        if ($txCode === 1000) {
+            if ($resultCode === 0) {
+                $success = $conn->prepare(
+                    "UPDATE mpesa_b2b_transactions
+                     SET result_code = 0, result_desc = ?,
+                         mpesa_receipt = ?, completed_at = NOW()
+                     WHERE id = ? AND result_code = 1000"
+                );
+                if (!$success) {
+                    throw new RuntimeException('Could not prepare B2B success update.');
+                }
+                $success->bind_param('ssi', $desc, $receipt, $txId);
+                $success->execute();
+                $success->close();
+                $status = 'processed';
+            } else {
+                $failure = $conn->prepare(
+                    "UPDATE mpesa_b2b_transactions
+                     SET result_code = ?, result_desc = ?, completed_at = NOW()
+                     WHERE id = ? AND result_code = 1000"
+                );
+                if (!$failure) {
+                    throw new RuntimeException('Could not prepare B2B failure update.');
+                }
+                $failure->bind_param('isi', $resultCode, $desc, $txId);
+                $failure->execute();
+                $claimed = $failure->affected_rows > 0;
+                $failure->close();
+
+                if (!$claimed) {
+                    throw new RuntimeException('Could not claim pending B2B transaction for refund.');
+                }
+
+                $refund = (float)$tx['transaction_amount'] + (float)$tx['fee_amount'];
+                $refundWhy = null;
+                $refundApplied = av_wallet_apply(
+                    $conn,
+                    (int)$tx['user_id'],
+                    $refund,
+                    'payout_release',
+                    'b2b_tx',
+                    (string)$txId,
+                    'B2B payment failed: ' . substr($desc, 0, 120),
+                    false,
+                    $refundWhy
+                );
+
+                if (!$refundApplied) {
+                    throw new RuntimeException(
+                        'B2B refund was not applied: ' . ($refundWhy ?? 'unknown')
+                    );
+                }
+
+                $withdrawn = $conn->prepare(
+                    "UPDATE users
+                     SET total_b2c_withdrawn =
+                         GREATEST(0, total_b2c_withdrawn - ?)
+                     WHERE id = ?"
+                );
+                if (!$withdrawn) {
+                    throw new RuntimeException('Could not prepare B2B withdrawal counter update.');
+                }
+
+                $amount = (float)$tx['transaction_amount'];
+                $userId = (int)$tx['user_id'];
+                $withdrawn->bind_param('di', $amount, $userId);
+                $withdrawn->execute();
+                $withdrawn->close();
+
+                $status = 'processed';
+            }
+        } elseif ($txCode === $resultCode) {
+            // Same terminal result already applied; safe duplicate delivery.
+            $status = 'processed';
+        } else {
+            // Never reverse a completed/refunded transaction automatically.
+            $status = 'needs_review';
+            av_log(
+                'b2b_review_needed.log',
+                "Conflicting callback for B2B tx {$txId}; stored status={$txCode}, callback code={$resultCode}"
+            );
+        }
+
+        $finish = $conn->prepare(
+            "UPDATE mpesa_b2b_callback_inbox
+             SET processing_status = ?,
+                 last_error = NULL,
+                 processed_at = NOW()
+             WHERE id = ?"
+        );
+        $finish->bind_param('si', $status, $inboxId);
+        $finish->execute();
+        $finish->close();
+
+        $conn->commit();
+        return $status;
+
+    } catch (Throwable $e) {
+        $conn->rollback();
+        error_log(
+            'AvenPay B2B callback processor failed for inbox ' .
+            $inboxId . ': ' . $e->getMessage()
+        );
+        throw $e;
+    }
+}
+
+function av_b2b_process_pending_for_transaction(mysqli $conn, int $txId): void
+{
+    $txStmt = $conn->prepare(
+        "SELECT conversation_id, originator_conversation_id
+         FROM mpesa_b2b_transactions WHERE id = ? LIMIT 1"
+    );
+    if (!$txStmt) {
+        throw new RuntimeException('Could not prepare B2B identifier lookup.');
+    }
+
+    $txStmt->bind_param('i', $txId);
+    $txStmt->execute();
+    $tx = $txStmt->get_result()->fetch_assoc();
+    $txStmt->close();
+
+    if (!$tx) {
+        return;
+    }
+
+    $conv = (string)($tx['conversation_id'] ?? '');
+    $orig = (string)($tx['originator_conversation_id'] ?? '');
+
+    if ($conv !== '' && $orig !== '') {
+        $stmt = $conn->prepare(
+            "SELECT id FROM mpesa_b2b_callback_inbox
+             WHERE processing_status = 'pending'
+               AND (conversation_id = ? OR originator_conversation_id = ?)
+             ORDER BY id ASC"
+        );
+        $stmt->bind_param('ss', $conv, $orig);
+    } elseif ($conv !== '') {
+        $stmt = $conn->prepare(
+            "SELECT id FROM mpesa_b2b_callback_inbox
+             WHERE processing_status = 'pending' AND conversation_id = ?
+             ORDER BY id ASC"
+        );
+        $stmt->bind_param('s', $conv);
+    } elseif ($orig !== '') {
+        $stmt = $conn->prepare(
+            "SELECT id FROM mpesa_b2b_callback_inbox
+             WHERE processing_status = 'pending' AND originator_conversation_id = ?
+             ORDER BY id ASC"
+        );
+        $stmt->bind_param('s', $orig);
+    } else {
+        return;
+    }
+
+    if (!$stmt) {
+        throw new RuntimeException('Could not prepare pending callback lookup.');
+    }
+
+    $stmt->execute();
+    $rows = $stmt->get_result();
+    $ids = [];
+
+    while ($row = $rows->fetch_assoc()) {
+        $ids[] = (int)$row['id'];
+    }
+    $stmt->close();
+
+    foreach ($ids as $inboxId) {
+        av_b2b_process_callback($conn, $inboxId);
+    }
+}
