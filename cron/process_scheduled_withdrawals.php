@@ -62,7 +62,14 @@ function av_b2c_sched_review(mysqli $conn, int $queueId, int $txId, string $reas
         );
         $queue->bind_param('si', $reason, $queueId);
         $queue->execute();
+        $queueUpdated = $queue->affected_rows === 1;
         $queue->close();
+
+        if (!$queueUpdated) {
+            throw new RuntimeException(
+                'Withdrawal queue could not be moved to manual review; transaction details were left unchanged.'
+            );
+        }
 
         $tx = av_b2c_sched_prepare(
             $conn,
