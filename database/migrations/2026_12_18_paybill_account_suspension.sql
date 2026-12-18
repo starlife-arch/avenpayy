@@ -9,6 +9,7 @@ CREATE TABLE paybill_account_suspensions (
     sender_phone VARCHAR(20) DEFAULT NULL,
     wallet_id_received VARCHAR(100) DEFAULT NULL,
     reason TEXT NOT NULL,
+    suspension_applied TINYINT(1) NOT NULL DEFAULT 0,
     review_status ENUM('pending_review','restored','confirmed_suspension') NOT NULL DEFAULT 'pending_review',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     reviewed_by INT DEFAULT NULL,
