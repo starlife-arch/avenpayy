@@ -39,7 +39,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         try {
             $lock = $conn->prepare(
                 "SELECT f.id, f.user_id, f.phone_number, f.status,
-                        u.email, u.username, u.active_wallet_reservation_id,
+                        u.email, u.username, u.status AS account_status, u.active_wallet_reservation_id,
                         r.status AS reservation_status,
                         (SELECT k.status FROM merchant_kyc_submissions k
                          WHERE k.user_id = u.id ORDER BY k.version_no DESC LIMIT 1) AS kyc_status
@@ -65,6 +65,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 throw new RuntimeException('Only an approved funding phone can be revoked.');
             }
             if ($decision === 'approved') {
+                if (strtolower((string) ($row['account_status'] ?? '')) !== 'active') {
+                    throw new RuntimeException('A suspended or inactive merchant account cannot receive a new funding-phone approval.');
+                }
                 if ((int) ($row['active_wallet_reservation_id'] ?? 0) < 1
                     || ($row['reservation_status'] ?? '') !== 'approved'
                     || ($row['kyc_status'] ?? '') !== 'approved') {
