@@ -21,14 +21,22 @@ if ($csrf === '' || $sessionCsrf === '' || !hash_equals($sessionCsrf, $csrf)) {
     exit;
 }
 
-$id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
+$rawId = trim((string) ($_POST['id'] ?? ''));
+$id = $rawId === '' ? null : filter_var($rawId, FILTER_VALIDATE_INT);
 $merchant = trim((string) ($_POST['merchant_name'] ?? ''));
 $type = (string) ($_POST['type'] ?? 'paybill');
 $shortcode = trim((string) ($_POST['shortcode'] ?? ''));
 $account = $type === 'till' ? null : trim((string) ($_POST['account_number'] ?? ''));
+$merchantLength = function_exists('mb_strlen') ? mb_strlen($merchant, 'UTF-8') : strlen($merchant);
 
-if ($merchant === '' || $shortcode === '' || mb_strlen($merchant) > 100) {
-    $_SESSION['error'] = 'Merchant name (maximum 100 characters) and shortcode are required.';
+if (
+    ($rawId !== '' && (!is_int($id) || $id < 1))
+    || !in_array($type, ['paybill', 'till'], true)
+    || $merchant === ''
+    || $shortcode === ''
+    || $merchantLength > 100
+) {
+    $_SESSION['error'] = 'Invalid settlement details. Check the merchant name, settlement type and shortcode.';
     header('Location: /settlement.php');
     exit;
 }
